@@ -32,9 +32,24 @@ jobs:
       - name: Accept Android licenses
         run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
 
+      - name: Fetch whisper.cpp source
+        run: |
+          mkdir -p app/src/main/cpp app/src/main/assets
+          git clone --depth 1 --branch v1.7.4 https://github.com/ggml-org/whisper.cpp.git app/src/main/cpp/whisper.cpp
+
+      - name: Download Whisper model
+        run: |
+          curl -L --fail --retry 3 -o app/src/main/assets/ggml-base-q5_1.bin https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base-q5_1.bin
+          ls -l app/src/main/assets
+
       - name: Generate project files
         run: |
           mkdir -p app/src/main/java/com/example/livecaption
+
+          cat > gradle.properties <<'EOF'
+          android.useAndroidX=true
+          org.gradle.jvmargs=-Xmx3g
+          EOF
 
           cat > settings.gradle.kts <<'EOF'
           pluginManagement {
@@ -75,8 +90,28 @@ jobs:
                   applicationId = "com.example.livecaption"
                   minSdk = 29
                   targetSdk = 34
-                  versionCode = 2
-                  versionName = "0.2"
+                  versionCode = 3
+                  versionName = "0.3"
+
+                  ndk {
+                      abiFilters.add("arm64-v8a")
+                  }
+                  externalNativeBuild {
+                      cmake {
+                          arguments("-DCMAKE_BUILD_TYPE=Release")
+                      }
+                  }
+              }
+
+              externalNativeBuild {
+                  cmake {
+                      path = file("src/main/cpp/CMakeLists.txt")
+                      version = "3.22.1"
+                  }
+              }
+
+              androidResources {
+                  noCompress.add("bin")
               }
 
               compileOptions {
@@ -88,12 +123,102 @@ jobs:
                   jvmTarget = "17"
               }
           }
+
+          dependencies {
+              implementation("com.google.mlkit:translate:17.0.3")
+          }
+          EOF
+
+          cat > app/src/main/cpp/CMakeLists.txt <<'EOF'
+          cmake_minimum_required(VERSION 3.18)
+          project(whisperjni)
+
+          set(CMAKE_CXX_STANDARD 17)
+          set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -O3")
+          set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -O3")
+          set(CMAKE_C_FLAGS_DEBUG "-O3 -DNDEBUG")
+          set(CMAKE_CXX_FLAGS_DEBUG "-O3 -DNDEBUG")
+
+          set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+          set(WHISPER_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+          set(WHISPER_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+          set(WHISPER_BUILD_SERVER OFF CACHE BOOL "" FORCE)
+          set(GGML_OPENMP OFF CACHE BOOL "" FORCE)
+          set(GGML_NATIVE OFF CACHE BOOL "" FORCE)
+
+          add_subdirectory(whisper.cpp whisper_build)
+
+          add_library(whisperjni SHARED jni.cpp)
+          target_include_directories(whisperjni PRIVATE
+              ${CMAKE_CURRENT_SOURCE_DIR}/whisper.cpp/include
+              ${CMAKE_CURRENT_SOURCE_DIR}/whisper.cpp/ggml/include)
+          target_link_libraries(whisperjni whisper log)
+          EOF
+
+          cat > app/src/main/cpp/jni.cpp <<'EOF'
+          #include <jni.h>
+          #include <string>
+          #include "whisper.h"
+
+          static whisper_context * g_ctx = nullptr;
+
+          extern "C" JNIEXPORT jboolean JNICALL
+          Java_com_example_livecaption_Whisper_loadModel(JNIEnv * env, jobject, jstring path) {
+              if (g_ctx != nullptr) {
+                  return JNI_TRUE;
+              }
+              const char * p = env->GetStringUTFChars(path, nullptr);
+              whisper_context_params cp = whisper_context_default_params();
+              cp.use_gpu = false;
+              g_ctx = whisper_init_from_file_with_params(p, cp);
+              env->ReleaseStringUTFChars(path, p);
+              return g_ctx != nullptr ? JNI_TRUE : JNI_FALSE;
+          }
+
+          extern "C" JNIEXPORT jbyteArray JNICALL
+          Java_com_example_livecaption_Whisper_transcribe(JNIEnv * env, jobject, jfloatArray samples) {
+              std::string result;
+              if (g_ctx != nullptr) {
+                  jsize n = env->GetArrayLength(samples);
+                  jfloat * data = env->GetFloatArrayElements(samples, nullptr);
+
+                  whisper_full_params wp = whisper_full_default_params(WHISPER_SAMPLING_GREEDY);
+                  wp.language = "auto";
+                  wp.n_threads = 4;
+                  wp.translate = false;
+                  wp.no_context = true;
+                  wp.single_segment = true;
+                  wp.print_realtime = false;
+                  wp.print_progress = false;
+                  wp.print_timestamps = false;
+                  wp.print_special = false;
+                  wp.suppress_blank = true;
+                  wp.no_speech_thold = 0.6f;
+
+                  int rc = whisper_full(g_ctx, wp, data, (int) n);
+                  env->ReleaseFloatArrayElements(samples, data, JNI_ABORT);
+
+                  if (rc == 0) {
+                      const char * lang = whisper_lang_str(whisper_full_lang_id(g_ctx));
+                      result += (lang != nullptr) ? lang : "";
+                      result += "|";
+                      int segs = whisper_full_n_segments(g_ctx);
+                      for (int i = 0; i < segs; i++) {
+                          result += whisper_full_get_segment_text(g_ctx, i);
+                      }
+                  }
+              }
+              jbyteArray out = env->NewByteArray((jsize) result.size());
+              env->SetByteArrayRegion(out, 0, (jsize) result.size(), (const jbyte *) result.data());
+              return out;
+          }
           EOF
 
           cat > app/src/main/AndroidManifest.xml <<'EOF'
           <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
+              <uses-permission android:name="android.permission.INTERNET" />
               <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
               <uses-permission android:name="android.permission.RECORD_AUDIO" />
               <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
@@ -119,6 +244,20 @@ jobs:
                       android:foregroundServiceType="mediaProjection" />
               </application>
           </manifest>
+          EOF
+
+          cat > app/src/main/java/com/example/livecaption/Whisper.kt <<'EOF'
+          package com.example.livecaption
+
+          object Whisper {
+              init {
+                  System.loadLibrary("whisperjni")
+              }
+
+              external fun loadModel(path: String): Boolean
+
+              external fun transcribe(samples: FloatArray): ByteArray
+          }
           EOF
 
           cat > app/src/main/java/com/example/livecaption/MainActivity.kt <<'EOF'
@@ -155,7 +294,7 @@ jobs:
                   root.setPadding(48, 48, 48, 48)
 
                   val info = TextView(this)
-                  info.text = "اضغط ابدأ، ثم شغّل أي فيديو.\nرح يظهر فوق الشاشة مؤشر لمستوى الصوت الملتقط."
+                  info.text = "اضغط ابدأ، ثم شغّل أي فيديو.\nرح تظهر الترجمة العربية فوق الشاشة.\n\nأول مرة: تحميل النموذج بياخد ثواني، وكل لغة جديدة بتحتاج إنترنت مرة وحدة لتحميل حزمة الترجمة."
                   info.textSize = 18f
                   info.gravity = Gravity.CENTER
                   info.textDirection = View.TEXT_DIRECTION_RTL
@@ -250,8 +389,18 @@ jobs:
           import android.os.IBinder
           import android.os.Looper
           import android.view.Gravity
+          import android.view.View
           import android.view.WindowManager
+          import android.widget.LinearLayout
           import android.widget.TextView
+          import com.google.android.gms.tasks.Tasks
+          import com.google.mlkit.common.model.DownloadConditions
+          import com.google.mlkit.nl.translate.TranslateLanguage
+          import com.google.mlkit.nl.translate.Translation
+          import com.google.mlkit.nl.translate.Translator
+          import com.google.mlkit.nl.translate.TranslatorOptions
+          import java.io.File
+          import java.util.concurrent.LinkedBlockingQueue
           import kotlin.math.sqrt
 
           class CaptureService : Service() {
@@ -260,15 +409,24 @@ jobs:
                   const val ACTION_STOP = "com.example.livecaption.STOP"
                   private const val CHANNEL_ID = "capture"
                   private const val SAMPLE_RATE = 16000
+                  private const val MODEL_FILE = "ggml-base-q5_1.bin"
+                  private const val SPEECH_RMS = 300.0
               }
 
               private var projection: MediaProjection? = null
               private var projectionCallback: MediaProjection.Callback? = null
               private var recorder: AudioRecord? = null
-              private var worker: Thread? = null
+              private var audioThread: Thread? = null
+              private var inferThread: Thread? = null
               @Volatile private var running = false
-              private var overlay: TextView? = null
+
+              private var overlay: LinearLayout? = null
+              private var arabicView: TextView? = null
+              private var origView: TextView? = null
               private val ui = Handler(Looper.getMainLooper())
+
+              private val queue = LinkedBlockingQueue<FloatArray>(2)
+              private val translators = HashMap<String, Translator>()
 
               override fun onBind(intent: Intent?): IBinder? = null
 
@@ -304,6 +462,8 @@ jobs:
                   projectionCallback = cb
 
                   showOverlay()
+                  running = true
+                  startInference()
                   startCapture()
                   return START_NOT_STICKY
               }
@@ -320,7 +480,7 @@ jobs:
                   )
                   val notification = Notification.Builder(this, CHANNEL_ID)
                       .setContentTitle("Live Caption")
-                      .setContentText("التقاط الصوت شغّال")
+                      .setContentText("الترجمة شغّالة")
                       .setSmallIcon(android.R.drawable.ic_btn_speak_now)
                       .addAction(Notification.Action.Builder(android.R.drawable.ic_media_pause, "إيقاف", stopIntent).build())
                       .build()
@@ -328,13 +488,25 @@ jobs:
               }
 
               private fun showOverlay() {
-                  val tv = TextView(this)
-                  tv.text = "🔊 في انتظار الصوت..."
-                  tv.setTextColor(Color.WHITE)
-                  tv.setBackgroundColor(Color.argb(190, 0, 0, 0))
-                  tv.textSize = 20f
-                  tv.setPadding(32, 24, 32, 24)
-                  tv.gravity = Gravity.CENTER
+                  val box = LinearLayout(this)
+                  box.orientation = LinearLayout.VERTICAL
+                  box.setBackgroundColor(Color.argb(200, 0, 0, 0))
+                  box.setPadding(32, 24, 32, 24)
+
+                  val ar = TextView(this)
+                  ar.setTextColor(Color.WHITE)
+                  ar.textSize = 22f
+                  ar.gravity = Gravity.CENTER
+                  ar.textDirection = View.TEXT_DIRECTION_RTL
+
+                  val orig = TextView(this)
+                  orig.setTextColor(Color.LTGRAY)
+                  orig.textSize = 14f
+                  orig.gravity = Gravity.CENTER
+                  orig.visibility = View.GONE
+
+                  box.addView(ar)
+                  box.addView(orig)
 
                   val params = WindowManager.LayoutParams(
                       WindowManager.LayoutParams.MATCH_PARENT,
@@ -347,8 +519,117 @@ jobs:
                   params.y = 120
 
                   val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
-                  wm.addView(tv, params)
-                  overlay = tv
+                  wm.addView(box, params)
+                  overlay = box
+                  arabicView = ar
+                  origView = orig
+                  show("⏳ جاري تحميل نموذج التعرف على الصوت...", "")
+              }
+
+              private fun show(ar: String, orig: String) {
+                  ui.post {
+                      arabicView?.text = ar
+                      origView?.text = orig
+                      origView?.visibility = if (orig.isEmpty()) View.GONE else View.VISIBLE
+                  }
+              }
+
+              private fun prepareModel(): Boolean {
+                  val out = File(filesDir, MODEL_FILE)
+                  if (!out.exists() || out.length() < 10000000L) {
+                      val tmp = File(filesDir, MODEL_FILE + ".tmp")
+                      assets.open(MODEL_FILE).use { input ->
+                          tmp.outputStream().use { output -> input.copyTo(output) }
+                      }
+                      if (!tmp.renameTo(out)) return false
+                  }
+                  return Whisper.loadModel(out.absolutePath)
+              }
+
+              private fun isNoise(t: String): Boolean {
+                  val x = t.trim()
+                  if (x.length < 2) return true
+                  if (x.startsWith("[") && x.endsWith("]")) return true
+                  if (x.startsWith("(") && x.endsWith(")")) return true
+                  if (x.startsWith("♪")) return true
+                  return false
+              }
+
+              private fun translate(lang: String, text: String): String? {
+                  val tag = TranslateLanguage.fromLanguageTag(lang) ?: return null
+                  val tr = translators.getOrPut(tag) {
+                      Translation.getClient(
+                          TranslatorOptions.Builder()
+                              .setSourceLanguage(tag)
+                              .setTargetLanguage(TranslateLanguage.ARABIC)
+                              .build()
+                      )
+                  }
+                  Tasks.await(tr.downloadModelIfNeeded(DownloadConditions.Builder().build()))
+                  return Tasks.await(tr.translate(text))
+              }
+
+              private fun startInference() {
+                  inferThread = Thread {
+                      var loaded = false
+                      try {
+                          loaded = prepareModel()
+                      } catch (e: Exception) {
+                          loaded = false
+                      }
+                      if (!loaded) {
+                          show("خطأ: ما انحمل نموذج الصوت", "")
+                          return@Thread
+                      }
+                      show("🎧 جاهز، شغّل فيديو", "")
+
+                      while (running) {
+                          val samples: FloatArray
+                          try {
+                              samples = queue.take()
+                          } catch (e: InterruptedException) {
+                              break
+                          }
+
+                          var raw: ByteArray? = null
+                          try {
+                              raw = Whisper.transcribe(samples)
+                          } catch (e: Exception) {
+                              raw = null
+                          }
+                          if (raw == null) continue
+
+                          val s = String(raw, Charsets.UTF_8)
+                          val sep = s.indexOf('|')
+                          if (sep < 0) continue
+                          val lang = s.substring(0, sep)
+                          val text = s.substring(sep + 1).trim()
+                          if (isNoise(text)) continue
+
+                          if (lang == "ar") {
+                              show(text, "")
+                              continue
+                          }
+
+                          show("⏳", text)
+                          var ar: String? = null
+                          try {
+                              ar = translate(lang, text)
+                          } catch (e: Exception) {
+                              ar = null
+                          }
+                          show(ar ?: ("(ما قدرت أترجم من اللغة: " + lang + ")"), text)
+                      }
+                  }
+                  inferThread?.start()
+              }
+
+              private fun submit(chunk: ShortArray, len: Int) {
+                  val f = FloatArray(len) { i -> chunk[i] / 32768f }
+                  if (!queue.offer(f)) {
+                      queue.poll()
+                      queue.offer(f)
+                  }
               }
 
               private fun startCapture() {
@@ -374,41 +655,63 @@ jobs:
                           .build()
                       recorder = rec
                       rec.startRecording()
-                      running = true
 
-                      worker = Thread {
-                          val buf = ShortArray(SAMPLE_RATE / 5)
+                      audioThread = Thread {
+                          val frame = ShortArray(SAMPLE_RATE / 5)
+                          val chunk = ShortArray(SAMPLE_RATE * 7)
+                          var len = 0
+                          var speech = false
+                          var silent = 0
                           while (running) {
-                              val n = rec.read(buf, 0, buf.size)
-                              if (n > 0) {
-                                  var sum = 0.0
-                                  for (i in 0 until n) {
-                                      val s = buf[i].toDouble()
-                                      sum += s * s
+                              val n = rec.read(frame, 0, frame.size)
+                              if (n <= 0) {
+                                  try { Thread.sleep(50) } catch (e: Exception) { }
+                                  continue
+                              }
+                              var sum = 0.0
+                              for (i in 0 until n) {
+                                  val v = frame[i].toDouble()
+                                  sum += v * v
+                              }
+                              val rms = sqrt(sum / n)
+                              if (rms > SPEECH_RMS) {
+                                  speech = true
+                                  silent = 0
+                              } else if (speech) {
+                                  silent++
+                              }
+                              if (speech) {
+                                  System.arraycopy(frame, 0, chunk, len, n)
+                                  len += n
+                                  val pauseReached = silent >= 3 && len >= 24000
+                                  val tooLong = len >= SAMPLE_RATE * 6
+                                  if (pauseReached || tooLong) {
+                                      submit(chunk, len)
+                                      len = 0
+                                      speech = false
+                                      silent = 0
                                   }
-                                  val rms = sqrt(sum / n)
-                                  val level = (rms / 2000.0 * 20).toInt().coerceIn(0, 20)
-                                  val text = if (level == 0) {
-                                      "🔇 ما في صوت ملتقط"
-                                  } else {
-                                      "🔊 " + "█".repeat(level)
-                                  }
-                                  ui.post { overlay?.text = text }
                               }
                           }
                       }
-                      worker?.start()
+                      audioThread?.start()
                   } catch (e: Exception) {
-                      overlay?.text = "خطأ: " + e.message
+                      show("خطأ: " + e.message, "")
                   }
               }
 
               override fun onDestroy() {
                   running = false
-                  try { worker?.join(500) } catch (e: Exception) { }
+                  inferThread?.interrupt()
+                  try { audioThread?.join(500) } catch (e: Exception) { }
                   try { recorder?.stop() } catch (e: Exception) { }
                   recorder?.release()
                   recorder = null
+                  queue.clear()
+                  translators.values.forEach {
+                      try { it.close() } catch (e: Exception) { }
+                  }
+                  translators.clear()
                   projectionCallback?.let { projection?.unregisterCallback(it) }
                   projection?.stop()
                   projection = null
