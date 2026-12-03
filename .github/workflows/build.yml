@@ -27,7 +27,7 @@ jobs:
         with:
           gradle-version: 8.9
 
-      - name: Keep the same signing key between builds
+      - name: Cache signing keystore
         uses: actions/cache@v4
         with:
           path: ~/.android/debug.keystore
@@ -46,7 +46,7 @@ jobs:
       - name: Fetch whisper.cpp source
         if: steps.cache-whisper-src.outputs.cache-hit != 'true'
         run: |
-          mkdir -p app/src/main/cpp app/src/main/assets
+          mkdir -p app/src/main/cpp
           git clone --depth 1 --branch v1.8.2 https://github.com/ggml-org/whisper.cpp.git app/src/main/cpp/whisper.cpp
 
       - name: Cache Whisper models
@@ -62,16 +62,19 @@ jobs:
           mkdir -p app/src/main/assets
           curl -L --fail --retry 3 -o app/src/main/assets/ggml-tiny-q5_1.bin https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny-q5_1.bin
           curl -L --fail --retry 3 -o app/src/main/assets/ggml-base-q5_1.bin https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base-q5_1.bin
-          ls -l app/src/main/assets
 
-      - name: Generate project files
+      - name: Generate Project Structure
         run: |
-          mkdir -p app/src/main/cpp app/src/main/assets
+          mkdir -p app/src/main/cpp
           mkdir -p app/src/main/java/com/example/livecaption
+          mkdir -p app/src/main/res/values
+          mkdir -p app/src/main/res/drawable
+          mkdir -p app/src/main/res/layout
 
           cat > gradle.properties <<'EOF'
           android.useAndroidX=true
           org.gradle.jvmargs=-Xmx3g
+          kotlin.code.style=official
           EOF
 
           cat > settings.gradle.kts <<'EOF'
@@ -83,6 +86,7 @@ jobs:
               }
           }
           dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
               repositories {
                   google()
                   mavenCentral()
@@ -110,18 +114,15 @@ jobs:
               compileSdk = 34
 
               buildFeatures {
-                  buildConfig = true
+                  viewBinding = true
               }
 
               defaultConfig {
                   applicationId = "com.example.livecaption"
                   minSdk = 29
                   targetSdk = 34
-                  versionCode = 11
-                  versionName = "1.1"
-
-                  val geminiKey = System.getenv("GEMINI_API_KEY") ?: ""
-                  buildConfigField("String", "GEMINI_API_KEY", "\"" + geminiKey + "\"")
+                  versionCode = 12
+                  versionName = "1.2"
 
                   ndk {
                       abiFilters.add("arm64-v8a")
@@ -155,7 +156,11 @@ jobs:
           }
 
           dependencies {
+              implementation("androidx.core:core-ktx:1.13.1")
+              implementation("androidx.appcompat:appcompat:1.7.0")
+              implementation("com.google.android.material:material:1.12.0")
               implementation("com.google.mlkit:translate:17.0.3")
+              implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
           }
           EOF
 
@@ -188,84 +193,522 @@ jobs:
           cat > app/src/main/cpp/jni.cpp <<'EOF'
           #include <jni.h>
           #include <string>
+          #include <mutex>
+          #include <thread>
+          #include <algorithm>
           #include "whisper.h"
 
           static whisper_context * g_ctx = nullptr;
           static std::string g_path;
+          static std::mutex g_mutex;
 
           extern "C" JNIEXPORT jboolean JNICALL
           Java_com_example_livecaption_Whisper_loadModel(JNIEnv * env, jobject, jstring path) {
+              std::lock_guard<std::mutex> lock(g_mutex);
+              if (path == nullptr) return JNI_FALSE;
+
               const char * p = env->GetStringUTFChars(path, nullptr);
               std::string np(p);
               env->ReleaseStringUTFChars(path, p);
+
               if (g_ctx != nullptr && g_path == np) {
                   return JNI_TRUE;
               }
               if (g_ctx != nullptr) {
                   whisper_free(g_ctx);
                   g_ctx = nullptr;
+                  g_path.clear();
               }
+
               whisper_context_params cp = whisper_context_default_params();
               cp.use_gpu = false;
               g_ctx = whisper_init_from_file_with_params(np.c_str(), cp);
-              g_path = np;
-              return g_ctx != nullptr ? JNI_TRUE : JNI_FALSE;
+              if (g_ctx != nullptr) {
+                  g_path = np;
+                  return JNI_TRUE;
+              }
+              return JNI_FALSE;
+          }
+
+          extern "C" JNIEXPORT void JNICALL
+          Java_com_example_livecaption_Whisper_freeModel(JNIEnv *, jobject) {
+              std::lock_guard<std::mutex> lock(g_mutex);
+              if (g_ctx != nullptr) {
+                  whisper_free(g_ctx);
+                  g_ctx = nullptr;
+                  g_path.clear();
+              }
           }
 
           extern "C" JNIEXPORT jbyteArray JNICALL
           Java_com_example_livecaption_Whisper_transcribe(JNIEnv * env, jobject, jfloatArray samples, jstring jlang) {
+              std::lock_guard<std::mutex> lock(g_mutex);
               std::string result;
-              const char * lg = env->GetStringUTFChars(jlang, nullptr);
-              std::string forced(lg != nullptr ? lg : "");
-              env->ReleaseStringUTFChars(jlang, lg);
-              if (g_ctx != nullptr) {
+
+              if (g_ctx != nullptr && samples != nullptr) {
+                  std::string forced;
+                  if (jlang != nullptr) {
+                      const char * lg = env->GetStringUTFChars(jlang, nullptr);
+                      if (lg != nullptr) {
+                          forced = lg;
+                          env->ReleaseStringUTFChars(jlang, lg);
+                      }
+                  }
+
                   jsize n = env->GetArrayLength(samples);
                   jfloat * data = env->GetFloatArrayElements(samples, nullptr);
 
-                  whisper_full_params wp = whisper_full_default_params(WHISPER_SAMPLING_GREEDY);
-                  if (forced.empty()) {
-                      wp.language = "auto";
-                      wp.detect_language = true;
-                  } else {
-                      wp.language = forced.c_str();
-                      wp.detect_language = false;
-                  }
-                  wp.n_threads = 4;
-                  wp.translate = false;
-                  wp.no_context = true;
-                  wp.single_segment = true;
-                  wp.print_realtime = false;
-                  wp.print_progress = false;
-                  wp.print_timestamps = false;
-                  wp.print_special = false;
-                  wp.suppress_blank = true;
-                  wp.suppress_nst = true;
-                  wp.no_speech_thold = 0.6f;
-                  wp.no_timestamps = true;
-                  wp.temperature_inc = 0.0f;
-                  wp.greedy.best_of = 1;
-                  int ac = (int) (n / 320) + 150;
-                  wp.audio_ctx = ac > 1500 ? 1500 : ac;
+                  if (data != nullptr && n > 0) {
+                      whisper_full_params wp = whisper_full_default_params(WHISPER_SAMPLING_GREEDY);
+                      if (forced.empty()) {
+                          wp.language = "auto";
+                          wp.detect_language = true;
+                      } else {
+                          wp.language = forced.c_str();
+                          wp.detect_language = false;
+                      }
 
-                  int rc = whisper_full(g_ctx, wp, data, (int) n);
-                  env->ReleaseFloatArrayElements(samples, data, JNI_ABORT);
+                      unsigned int cores = std::thread::hardware_concurrency();
+                      wp.n_threads = std::max(2, std::min(4, (int)(cores > 0 ? cores / 2 : 4)));
+                      wp.translate = false;
+                      wp.no_context = true;
+                      wp.single_segment = true;
+                      wp.print_realtime = false;
+                      wp.print_progress = false;
+                      wp.print_timestamps = false;
+                      wp.print_special = false;
+                      wp.suppress_blank = true;
+                      wp.suppress_nst = true;
+                      wp.no_speech_thold = 0.6f;
+                      wp.no_timestamps = true;
+                      wp.temperature_inc = 0.0f;
+                      wp.greedy.best_of = 1;
 
-                  if (rc == 0) {
-                      const char * lang = forced.empty()
-                          ? whisper_lang_str(whisper_full_lang_id(g_ctx))
-                          : forced.c_str();
-                      result += (lang != nullptr) ? lang : "";
-                      result += "|";
-                      int segs = whisper_full_n_segments(g_ctx);
-                      for (int i = 0; i < segs; i++) {
-                          result += whisper_full_get_segment_text(g_ctx, i);
+                      int ac = (int)(n / 320) + 150;
+                      wp.audio_ctx = ac > 1500 ? 1500 : ac;
+
+                      int rc = whisper_full(g_ctx, wp, data, (int)n);
+                      env->ReleaseFloatArrayElements(samples, data, JNI_ABORT);
+
+                      if (rc == 0) {
+                          const char * lang = forced.empty()
+                              ? whisper_lang_str(whisper_full_lang_id(g_ctx))
+                              : forced.c_str();
+                          result += (lang != nullptr) ? lang : "";
+                          result += "|";
+                          int segs = whisper_full_n_segments(g_ctx);
+                          for (int i = 0; i < segs; i++) {
+                              const char * txt = whisper_full_get_segment_text(g_ctx, i);
+                              if (txt != nullptr) result += txt;
+                          }
                       }
                   }
               }
-              jbyteArray out = env->NewByteArray((jsize) result.size());
-              env->SetByteArrayRegion(out, 0, (jsize) result.size(), (const jbyte *) result.data());
+
+              jbyteArray out = env->NewByteArray((jsize)result.size());
+              if (!result.empty()) {
+                  env->SetByteArrayRegion(out, 0, (jsize)result.size(), (const jbyte *)result.data());
+              }
               return out;
           }
+          EOF
+
+          cat > app/src/main/res/values/colors.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <color name="bg_dark">#0F1115</color>
+              <color name="card_bg">#1B1F27</color>
+              <color name="card_soft">#242934</color>
+              <color name="accent">#5C8DFF</color>
+              <color name="green">#34A853</color>
+              <color name="red">#E53935</color>
+              <color name="text_primary">#F2F4F8</color>
+              <color name="text_muted">#9AA3B2</color>
+              <color name="overlay_bg">#D90B0D10</color>
+          </resources>
+          EOF
+
+          cat > app/src/main/res/drawable/bg_card.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <shape xmlns:android="http://schemas.android.com/apk/res/android">
+              <solid android:color="@color/card_bg" />
+              <corners android:radius="18dp" />
+          </shape>
+          EOF
+
+          cat > app/src/main/res/drawable/bg_spinner.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <shape xmlns:android="http://schemas.android.com/apk/res/android">
+              <solid android:color="@color/card_soft" />
+              <corners android:radius="12dp" />
+          </shape>
+          EOF
+
+          cat > app/src/main/res/drawable/bg_overlay.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <shape xmlns:android="http://schemas.android.com/apk/res/android">
+              <solid android:color="@color/overlay_bg" />
+              <corners android:radius="16dp" />
+              <stroke android:width="1dp" android:color="#33FFFFFF" />
+          </shape>
+          EOF
+
+          cat > app/src/main/res/layout/activity_main.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+              android:layout_width="match_parent"
+              android:layout_height="match_parent"
+              android:background="@color/bg_dark"
+              android:fillViewport="true">
+
+              <LinearLayout
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:orientation="vertical"
+                  android:padding="16dp">
+
+                  <LinearLayout
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:gravity="center"
+                      android:orientation="vertical"
+                      android:paddingVertical="16dp">
+
+                      <TextView
+                          android:layout_width="wrap_content"
+                          android:layout_height="wrap_content"
+                          android:text="🎬"
+                          android:textSize="44sp" />
+
+                      <TextView
+                          android:layout_width="wrap_content"
+                          android:layout_height="wrap_content"
+                          android:layout_marginTop="4dp"
+                          android:text="Live Caption Pro"
+                          android:textColor="@color/text_primary"
+                          android:textSize="26sp"
+                          android:textStyle="bold" />
+
+                      <TextView
+                          android:layout_width="wrap_content"
+                          android:layout_height="wrap_content"
+                          android:layout_marginTop="4dp"
+                          android:text="ترجمة فورية لأي فيديو وصوت على جهازك"
+                          android:textColor="@color/accent"
+                          android:textSize="14sp" />
+                  </LinearLayout>
+
+                  <LinearLayout
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:layout_marginBottom="12dp"
+                      android:background="@drawable/bg_card"
+                      android:orientation="vertical"
+                      android:padding="16dp">
+
+                      <TextView
+                          android:layout_width="match_parent"
+                          android:layout_height="wrap_content"
+                          android:layout_marginBottom="12dp"
+                          android:text="🎮 التحكم السريع"
+                          android:textColor="@color/text_primary"
+                          android:textDirection="rtl"
+                          android:textSize="16sp"
+                          android:textStyle="bold" />
+
+                      <LinearLayout
+                          android:layout_width="match_parent"
+                          android:layout_height="wrap_content"
+                          android:orientation="horizontal">
+
+                          <Button
+                              android:id="@+id/btnStart"
+                              android:layout_width="0dp"
+                              android:layout_height="52dp"
+                              android:layout_marginEnd="6dp"
+                              android:layout_weight="1"
+                              android:backgroundTint="@color/green"
+                              android:text="▶️ ابدأ الترجمة"
+                              android:textColor="@android:color/white"
+                              android:textStyle="bold" />
+
+                          <Button
+                              android:id="@+id/btnStop"
+                              android:layout_width="0dp"
+                              android:layout_height="52dp"
+                              android:layout_marginStart="6dp"
+                              android:layout_weight="1"
+                              android:backgroundTint="@color/red"
+                              android:text="⏹ إيقاف"
+                              android:textColor="@android:color/white"
+                              android:textStyle="bold" />
+                      </LinearLayout>
+
+                      <LinearLayout
+                          android:layout_width="match_parent"
+                          android:layout_height="wrap_content"
+                          android:layout_marginTop="8dp"
+                          android:orientation="horizontal">
+
+                          <Button
+                              android:id="@+id/btnShare"
+                              android:layout_width="0dp"
+                              android:layout_height="46dp"
+                              android:layout_marginEnd="6dp"
+                              android:layout_weight="1"
+                              android:backgroundTint="@color/accent"
+                              android:text="📤 مشاركة السجل"
+                              android:textColor="@android:color/white"
+                              android:textSize="13sp" />
+
+                          <Button
+                              android:id="@+id/btnClearHistory"
+                              android:layout_width="0dp"
+                              android:layout_height="46dp"
+                              android:layout_marginStart="6dp"
+                              android:layout_weight="1"
+                              android:backgroundTint="@color/card_soft"
+                              android:text="🗑️ مسح السجل"
+                              android:textColor="@color/text_muted"
+                              android:textSize="13sp" />
+                      </LinearLayout>
+                  </LinearLayout>
+
+                  <LinearLayout
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:layout_marginBottom="12dp"
+                      android:background="@drawable/bg_card"
+                      android:orientation="vertical"
+                      android:padding="16dp">
+
+                      <TextView
+                          android:layout_width="match_parent"
+                          android:layout_height="wrap_content"
+                          android:layout_marginBottom="8dp"
+                          android:text="⚙️ إعدادات اللغة والعرض"
+                          android:textColor="@color/text_primary"
+                          android:textDirection="rtl"
+                          android:textSize="16sp"
+                          android:textStyle="bold" />
+
+                      <TextView
+                          android:layout_width="match_parent"
+                          android:layout_height="wrap_content"
+                          android:layout_marginTop="6dp"
+                          android:text="🎧 لغة الفيديو (المصدر)"
+                          android:textColor="@color/text_muted"
+                          android:textDirection="rtl"
+                          android:textSize="13sp" />
+
+                      <Spinner
+                          android:id="@+id/spinnerSrc"
+                          android:layout_width="match_parent"
+                          android:layout_height="48dp"
+                          android:layout_marginTop="4dp"
+                          android:background="@drawable/bg_spinner"
+                          android:paddingHorizontal="12dp" />
+
+                      <TextView
+                          android:layout_width="match_parent"
+                          android:layout_height="wrap_content"
+                          android:layout_marginTop="12dp"
+                          android:text="🌐 الترجمة إلى"
+                          android:textColor="@color/text_muted"
+                          android:textDirection="rtl"
+                          android:textSize="13sp" />
+
+                      <Spinner
+                          android:id="@+id/spinnerTgt"
+                          android:layout_width="match_parent"
+                          android:layout_height="48dp"
+                          android:layout_marginTop="4dp"
+                          android:background="@drawable/bg_spinner"
+                          android:paddingHorizontal="12dp" />
+
+                      <LinearLayout
+                          android:layout_width="match_parent"
+                          android:layout_height="wrap_content"
+                          android:layout_marginTop="14dp"
+                          android:gravity="center_vertical"
+                          android:orientation="horizontal">
+
+                          <TextView
+                              android:id="@+id/tvSizeValue"
+                              android:layout_width="wrap_content"
+                              android:layout_height="wrap_content"
+                              android:text="22sp"
+                              android:textColor="@color/accent"
+                              android:textStyle="bold" />
+
+                          <TextView
+                              android:layout_width="0dp"
+                              android:layout_height="wrap_content"
+                              android:layout_weight="1"
+                              android:text="🔠 حجم خط الترجمة"
+                              android:textColor="@color/text_muted"
+                              android:textDirection="rtl"
+                              android:textSize="13sp" />
+                      </LinearLayout>
+
+                      <SeekBar
+                          android:id="@+id/seekTextSize"
+                          android:layout_width="match_parent"
+                          android:layout_height="wrap_content"
+                          android:layout_marginTop="6dp"
+                          android:max="18"
+                          android:progress="6" />
+
+                      <CheckBox
+                          android:id="@+id/cbAccurate"
+                          android:layout_width="match_parent"
+                          android:layout_height="wrap_content"
+                          android:layout_marginTop="10dp"
+                          android:text="🎯 نموذج Base الأدق (يستهلك بطارية أكثر)"
+                          android:textColor="@color/text_primary"
+                          android:textDirection="rtl" />
+
+                      <CheckBox
+                          android:id="@+id/cbOnlyTranslation"
+                          android:layout_width="match_parent"
+                          android:layout_height="wrap_content"
+                          android:text="🙈 إخفاء النص الأصلي وعرض الترجمة فقط"
+                          android:textColor="@color/text_primary"
+                          android:textDirection="rtl" />
+
+                      <TextView
+                          android:layout_width="match_parent"
+                          android:layout_height="wrap_content"
+                          android:layout_marginTop="12dp"
+                          android:text="✨ مفتاح Gemini API (اختياري لترجمة أدق بالسياق)"
+                          android:textColor="@color/text_muted"
+                          android:textDirection="rtl"
+                          android:textSize="13sp" />
+
+                      <EditText
+                          android:id="@+id/etGeminiKey"
+                          android:layout_width="match_parent"
+                          android:layout_height="46dp"
+                          android:layout_marginTop="4dp"
+                          android:background="@drawable/bg_spinner"
+                          android:hint="AIzaSy..."
+                          android:inputType="textPassword"
+                          android:paddingHorizontal="12dp"
+                          android:textColor="@color/text_primary"
+                          android:textColorHint="@color/text_muted"
+                          android:textSize="13sp" />
+                  </LinearLayout>
+
+                  <LinearLayout
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:layout_marginBottom="12dp"
+                      android:background="@drawable/bg_card"
+                      android:orientation="vertical"
+                      android:padding="16dp">
+
+                      <TextView
+                          android:layout_width="match_parent"
+                          android:layout_height="wrap_content"
+                          android:text="📦 حزم الترجمة بدون إنترنت (ML Kit)"
+                          android:textColor="@color/text_primary"
+                          android:textDirection="rtl"
+                          android:textSize="16sp"
+                          android:textStyle="bold" />
+
+                      <TextView
+                          android:layout_width="match_parent"
+                          android:layout_height="wrap_content"
+                          android:layout_marginTop="4dp"
+                          android:layout_marginBottom="10dp"
+                          android:text="حمّل اللغات مرة واحدة (~30MB) لترجمة فورية بدون إنترنت."
+                          android:textColor="@color/text_muted"
+                          android:textDirection="rtl"
+                          android:textSize="12sp" />
+
+                      <LinearLayout
+                          android:id="@+id/packsContainer"
+                          android:layout_width="match_parent"
+                          android:layout_height="wrap_content"
+                          android:orientation="vertical" />
+                  </LinearLayout>
+
+              </LinearLayout>
+          </ScrollView>
+          EOF
+
+          cat > app/src/main/res/layout/view_overlay.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:layout_width="match_parent"
+              android:layout_height="wrap_content"
+              android:layout_marginHorizontal="12dp"
+              android:background="@drawable/bg_overlay"
+              android:orientation="vertical"
+              android:padding="12dp">
+
+              <LinearLayout
+                  android:id="@+id/dragHandle"
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:gravity="center_vertical"
+                  android:orientation="horizontal"
+                  android:paddingBottom="6dp">
+
+                  <TextView
+                      android:id="@+id/tvCloseOverlay"
+                      android:layout_width="28dp"
+                      android:layout_height="28dp"
+                      android:gravity="center"
+                      android:text="✕"
+                      android:textColor="#FF6B6B"
+                      android:textSize="14sp"
+                      android:textStyle="bold" />
+
+                  <TextView
+                      android:id="@+id/tvStatus"
+                      android:layout_width="0dp"
+                      android:layout_height="wrap_content"
+                      android:layout_weight="1"
+                      android:ellipsize="end"
+                      android:gravity="center"
+                      android:maxLines="1"
+                      android:text="⏳ جاري التحضير..."
+                      android:textColor="#FFD54F"
+                      android:textDirection="rtl"
+                      android:textSize="11sp" />
+
+                  <TextView
+                      android:layout_width="28dp"
+                      android:layout_height="28dp"
+                      android:gravity="center"
+                      android:text="⠿"
+                      android:textColor="#9AA3B2"
+                      android:textSize="16sp" />
+              </LinearLayout>
+
+              <TextView
+                  android:id="@+id/tvTranslated"
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:gravity="center"
+                  android:lineSpacingExtra="4dp"
+                  android:text="🎧 جاهز، شغّل أي فيديو..."
+                  android:textColor="@android:color/white"
+                  android:textSize="22sp"
+                  android:textStyle="bold" />
+
+              <TextView
+                  android:id="@+id/tvOriginal"
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:layout_marginTop="4dp"
+                  android:gravity="center"
+                  android:textColor="#B0BEC5"
+                  android:textSize="14sp"
+                  android:visibility="gone" />
+
+          </LinearLayout>
           EOF
 
           cat > app/src/main/AndroidManifest.xml <<'EOF'
@@ -280,8 +723,8 @@ jobs:
               <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
               <application
-                  android:label="Live Caption"
-                  android:theme="@android:style/Theme.Material.NoActionBar">
+                  android:label="Live Caption Pro"
+                  android:theme="@style/Theme.MaterialComponents.DayNight.NoActionBar">
 
                   <activity
                       android:name=".MainActivity"
@@ -309,8 +752,183 @@ jobs:
               }
 
               external fun loadModel(path: String): Boolean
-
+              external fun freeModel()
               external fun transcribe(samples: FloatArray, lang: String): ByteArray
+          }
+          EOF
+
+          cat > app/src/main/java/com/example/livecaption/TranslationManager.kt <<'EOF'
+          package com.example.livecaption
+
+          import com.google.android.gms.tasks.Task
+          import com.google.mlkit.common.model.DownloadConditions
+          import com.google.mlkit.nl.translate.TranslateLanguage
+          import com.google.mlkit.nl.translate.Translation
+          import com.google.mlkit.nl.translate.Translator
+          import com.google.mlkit.nl.translate.TranslatorOptions
+          import kotlinx.coroutines.Dispatchers
+          import kotlinx.coroutines.suspendCancellableCoroutine
+          import kotlinx.coroutines.withContext
+          import kotlinx.coroutines.withTimeout
+          import org.json.JSONArray
+          import org.json.JSONObject
+          import java.net.HttpURLConnection
+          import java.net.URL
+          import java.net.URLEncoder
+          import java.util.concurrent.ConcurrentHashMap
+          import kotlin.coroutines.resume
+          import kotlin.coroutines.resumeWithException
+
+          class TranslationManager {
+
+              data class TranslationResult(val text: String, val engine: String)
+
+              private val translators = ConcurrentHashMap<String, Translator>()
+              private val mlkitFails = ConcurrentHashMap<String, Int>()
+
+              private suspend fun <T> Task<T>.awaitResult(): T = suspendCancellableCoroutine { cont ->
+                  addOnSuccessListener { cont.resume(it) }
+                  addOnFailureListener { cont.resumeWithException(it) }
+              }
+
+              fun normalizeLangCode(whisperCode: String): String {
+                  return when (whisperCode.lowercase().trim()) {
+                      "iw" -> "he"
+                      "jw" -> "jv"
+                      "zh" -> "zh-CN"
+                      else -> whisperCode.lowercase().trim()
+                  }
+              }
+
+              private fun getMlKitTranslator(srcLang: String, tgtLang: String): Translator? {
+                  val srcTag = TranslateLanguage.fromLanguageTag(srcLang) ?: return null
+                  val tgtTag = TranslateLanguage.fromLanguageTag(tgtLang) ?: TranslateLanguage.ARABIC
+                  val key = "$srcTag->$tgtTag"
+                  return translators.getOrPut(key) {
+                      Translation.getClient(
+                          TranslatorOptions.Builder()
+                              .setSourceLanguage(srcTag)
+                              .setTargetLanguage(tgtTag)
+                              .build()
+                      )
+                  }
+              }
+
+              suspend fun translate(
+                  rawSrcLang: String,
+                  tgtLang: String,
+                  text: String,
+                  geminiApiKey: String,
+                  onStatus: (String) -> Unit
+              ): TranslationResult? = withContext(Dispatchers.IO) {
+                  val srcLang = normalizeLangCode(rawSrcLang)
+
+                  val fails = mlkitFails[srcLang] ?: 0
+                  val mlTranslator = getMlKitTranslator(srcLang, tgtLang)
+                  if (fails < 2 && mlTranslator != null) {
+                      try {
+                          onStatus("📴 ترجمة محلية ($srcLang)...")
+                          withTimeout(45_000L) {
+                              mlTranslator.downloadModelIfNeeded(DownloadConditions.Builder().build()).awaitResult()
+                          }
+                          val translated = withTimeout(10_000L) {
+                              mlTranslator.translate(text).awaitResult()
+                          }
+                          mlkitFails.remove(srcLang)
+                          return@withContext TranslationResult(translated, "محلي 📴")
+                      } catch (e: Exception) {
+                          mlkitFails[srcLang] = fails + 1
+                      }
+                  }
+
+                  if (geminiApiKey.isNotBlank()) {
+                      try {
+                          onStatus("✨ ترجمة عبر Gemini...")
+                          val translated = translateWithGemini(srcLang, tgtLang, text, geminiApiKey)
+                          if (!translated.isNullOrBlank()) {
+                              return@withContext TranslationResult(translated, "Gemini ✨")
+                          }
+                      } catch (_: Exception) {
+                      }
+                  }
+
+                  try {
+                      onStatus("🌐 ترجمة سحابية...")
+                      val translated = translateOnlineFallback(srcLang, tgtLang, text)
+                      if (!translated.isNullOrBlank()) {
+                          return@withContext TranslationResult(translated, "سحابي 🌐")
+                      }
+                  } catch (_: Exception) {
+                  }
+
+                  return@withContext null
+              }
+
+              private fun translateWithGemini(srcLang: String, tgtLang: String, text: String, apiKey: String): String? {
+                  val prompt = "Translate from '$srcLang' to '$tgtLang'. Output ONLY the natural translation without quotes or notes:\n$text"
+                  val body = JSONObject().apply {
+                      put("contents", JSONArray().put(
+                          JSONObject().put("parts", JSONArray().put(JSONObject().put("text", prompt)))
+                      ))
+                      put("generationConfig", JSONObject().put("temperature", 0.0).put("maxOutputTokens", 300))
+                  }
+
+                  val url = URL("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=$apiKey")
+                  val conn = (url.openConnection() as HttpURLConnection).apply {
+                      requestMethod = "POST"
+                      connectTimeout = 6000
+                      readTimeout = 10000
+                      setRequestProperty("Content-Type", "application/json")
+                      doOutput = true
+                  }
+
+                  return try {
+                      conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+                      if (conn.responseCode != 200) return null
+                      val resp = conn.inputStream.bufferedReader().readText()
+                      val parts = JSONObject(resp)
+                          .getJSONArray("candidates")
+                          .getJSONObject(0)
+                          .getJSONObject("content")
+                          .getJSONArray("parts")
+                      buildString {
+                          for (i in 0 until parts.length()) {
+                              append(parts.getJSONObject(i).optString("text"))
+                          }
+                      }.trim().ifEmpty { null }
+                  } finally {
+                      conn.disconnect()
+                  }
+              }
+
+              private fun translateOnlineFallback(srcLang: String, tgtLang: String, text: String): String? {
+                  val q = URLEncoder.encode(text, "UTF-8")
+                  val url = URL("https://translate.googleapis.com/translate_a/single?client=gtx&sl=$srcLang&tl=$tgtLang&dt=t&q=$q")
+                  val conn = (url.openConnection() as HttpURLConnection).apply {
+                      requestMethod = "GET"
+                      connectTimeout = 6000
+                      readTimeout = 6000
+                      setRequestProperty("User-Agent", "Mozilla/5.0")
+                  }
+
+                  return try {
+                      val body = conn.inputStream.bufferedReader().readText()
+                      val parts = JSONArray(body).getJSONArray(0)
+                      buildString {
+                          for (i in 0 until parts.length()) {
+                              val seg = parts.optJSONArray(i)
+                              if (seg != null && !seg.isNull(0)) append(seg.getString(0))
+                          }
+                      }.trim().ifEmpty { null }
+                  } finally {
+                      conn.disconnect()
+                  }
+              }
+
+              fun close() {
+                  translators.values.forEach { runCatching { it.close() } }
+                  translators.clear()
+              }
           }
           EOF
 
@@ -318,339 +936,81 @@ jobs:
           package com.example.livecaption
 
           import android.Manifest
-          import android.app.Activity
           import android.content.Context
           import android.content.Intent
           import android.content.SharedPreferences
           import android.content.pm.PackageManager
           import android.graphics.Color
-          import android.graphics.Typeface
-          import android.graphics.drawable.GradientDrawable
           import android.media.projection.MediaProjectionManager
           import android.net.Uri
           import android.os.Build
           import android.os.Bundle
           import android.provider.Settings
+          import android.text.Editable
+          import android.text.TextWatcher
           import android.view.Gravity
           import android.view.View
+          import android.widget.AdapterView
           import android.widget.ArrayAdapter
           import android.widget.Button
-          import android.widget.CheckBox
           import android.widget.LinearLayout
-          import android.widget.ScrollView
           import android.widget.SeekBar
-          import android.widget.Spinner
           import android.widget.TextView
           import android.widget.Toast
+          import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.appcompat.app.AppCompatActivity
+          import androidx.core.content.ContextCompat
+          import com.example.livecaption.databinding.ActivityMainBinding
           import com.google.mlkit.common.model.DownloadConditions
           import com.google.mlkit.common.model.RemoteModelManager
           import com.google.mlkit.nl.translate.TranslateRemoteModel
           import java.io.File
 
-          class MainActivity : Activity() {
+          class MainActivity : AppCompatActivity() {
 
-              companion object {
-                  private val BG = Color.rgb(15, 17, 21)
-                  private val CARD = Color.rgb(27, 31, 39)
-                  private val CARD_SOFT = Color.rgb(36, 41, 52)
-                  private val ACCENT = Color.rgb(92, 141, 255)
-                  private val GREEN = Color.rgb(52, 168, 83)
-                  private val RED = Color.rgb(229, 57, 53)
-                  private val ORANGE = Color.rgb(255, 152, 0)
-                  private val TEXT = Color.rgb(242, 244, 248)
-                  private val MUTED = Color.rgb(154, 163, 178)
-              }
-
-              private val reqProjection = 100
-              private val reqPermissions = 101
+              private lateinit var binding: ActivityMainBinding
+              private lateinit var prefs: SharedPreferences
 
               private val srcNames = arrayOf("🌍 اكتشاف تلقائي", "🇬🇧 الإنجليزية", "🇩🇪 الألمانية", "🇹🇷 التركية", "🇫🇷 الفرنسية", "🇪🇸 الإسبانية", "🇮🇹 الإيطالية", "🇷🇺 الروسية", "🇸🇦 العربية", "🇳🇱 الهولندية", "🇵🇱 البولندية", "🇵🇹 البرتغالية", "🇺🇦 الأوكرانية", "🇮🇷 الفارسية", "🇮🇳 الهندية", "🇯🇵 اليابانية", "🇰🇷 الكورية", "🇨🇳 الصينية")
               private val srcCodes = arrayOf("", "en", "de", "tr", "fr", "es", "it", "ru", "ar", "nl", "pl", "pt", "uk", "fa", "hi", "ja", "ko", "zh")
               private val tgtNames = arrayOf("🇸🇦 العربية", "🇬🇧 الإنجليزية", "🇩🇪 الألمانية", "🇹🇷 التركية", "🇫🇷 الفرنسية", "🇪🇸 الإسبانية", "🇮🇹 الإيطالية", "🇷🇺 الروسية", "🇳🇱 الهولندية", "🇵🇱 البولندية", "🇵🇹 البرتغالية", "🇺🇦 الأوكرانية", "🇮🇷 الفارسية", "🇮🇳 الهندية", "🇯🇵 اليابانية", "🇰🇷 الكورية", "🇨🇳 الصينية")
               private val tgtCodes = arrayOf("ar", "en", "de", "tr", "fr", "es", "it", "ru", "nl", "pl", "pt", "uk", "fa", "hi", "ja", "ko", "zh")
 
-              private lateinit var prefs: SharedPreferences
               private val packStatuses = HashMap<String, TextView>()
-              private val packNames = HashMap<String, String>()
               private val packState = HashMap<String, String>()
 
-              private fun rounded(color: Int, radiusDp: Float): GradientDrawable {
-                  val g = GradientDrawable()
-                  g.setColor(color)
-                  g.cornerRadius = radiusDp * resources.displayMetrics.density
-                  return g
-              }
-
-              private fun card(): LinearLayout {
-                  val c = LinearLayout(this)
-                  c.orientation = LinearLayout.VERTICAL
-                  c.background = rounded(CARD, 20f)
-                  val p = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
-                  p.setMargins(0, 12, 0, 12)
-                  c.layoutParams = p
-                  c.setPadding(30, 26, 30, 26)
-                  return c
-              }
-
-              private fun sectionTitle(text: String): TextView {
-                  val t = TextView(this)
-                  t.text = text
-                  t.textSize = 17f
-                  t.setTypeface(null, Typeface.BOLD)
-                  t.setTextColor(TEXT)
-                  t.textDirection = View.TEXT_DIRECTION_RTL
-                  t.setPadding(0, 0, 0, 10)
-                  return t
-              }
-
-              private fun fieldLabel(text: String): TextView {
-                  val t = TextView(this)
-                  t.text = text
-                  t.textSize = 13f
-                  t.setTextColor(MUTED)
-                  t.textDirection = View.TEXT_DIRECTION_RTL
-                  t.setPadding(0, 14, 0, 6)
-                  return t
-              }
-
-              private fun styleButton(b: Button, color: Int) {
-                  b.background = rounded(color, 16f)
-                  b.setTextColor(Color.WHITE)
-                  b.textSize = 16f
-                  b.setTypeface(null, Typeface.BOLD)
-                  b.setPadding(0, 20, 0, 20)
-                  val p = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
-                  p.setMargins(0, 10, 0, 10)
-                  b.layoutParams = p
-              }
-
-              private fun makeSpinner(names: Array<String>, codes: Array<String>, prefKey: String, defaultCode: String): Spinner {
-                  val s = Spinner(this)
-                  val ad = ArrayAdapter(this, android.R.layout.simple_spinner_item, names)
-                  ad.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
-                  s.adapter = ad
-                  s.background = rounded(CARD_SOFT, 12f)
-                  s.setPadding(20, 10, 20, 10)
-                  val current = prefs.getString(prefKey, defaultCode) ?: defaultCode
-                  val idx = codes.indexOf(current)
-                  s.setSelection(if (idx >= 0) idx else 0)
-                  s.onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
-                      override fun onItemSelected(parent: android.widget.AdapterView<*>?, view: View?, position: Int, id: Long) {
-                          prefs.edit().putString(prefKey, codes[position]).apply()
-                      }
-                      override fun onNothingSelected(parent: android.widget.AdapterView<*>?) { }
+              private val permissionLauncher = registerForActivityResult(
+                  ActivityResultContracts.RequestMultiplePermissions()
+              ) { grants ->
+                  if (grants[Manifest.permission.RECORD_AUDIO] == true) {
+                      launchScreenCapture()
+                  } else {
+                      Toast.makeText(this, "يجب منح إذن الميكروفون لالتقاط صوت النظام", Toast.LENGTH_LONG).show()
                   }
-                  return s
+              }
+
+              private val projectionLauncher = registerForActivityResult(
+                  ActivityResultContracts.StartActivityForResult()
+              ) { result ->
+                  if (result.resultCode == RESULT_OK && result.data != null) {
+                      val intent = Intent(this, CaptureService::class.java).apply {
+                          putExtra("code", result.resultCode)
+                          putExtra("data", result.data)
+                      }
+                      ContextCompat.startForegroundService(this, intent)
+                      Toast.makeText(this, "شغّل الفيديو الآن 🎬", Toast.LENGTH_SHORT).show()
+                  }
               }
 
               override fun onCreate(savedInstanceState: Bundle?) {
                   super.onCreate(savedInstanceState)
+                  binding = ActivityMainBinding.inflate(layoutInflater)
+                  setContentView(binding.root)
+
                   prefs = getSharedPreferences("prefs", Context.MODE_PRIVATE)
-
-                  val scroll = ScrollView(this)
-                  scroll.setBackgroundColor(BG)
-                  val root = LinearLayout(this)
-                  root.orientation = LinearLayout.VERTICAL
-                  root.setPadding(36, 40, 36, 40)
-                  scroll.addView(root)
-
-                  val header = LinearLayout(this)
-                  header.orientation = LinearLayout.VERTICAL
-                  header.gravity = Gravity.CENTER
-                  header.setPadding(0, 10, 0, 24)
-
-                  val logo = TextView(this)
-                  logo.text = "🎬"
-                  logo.textSize = 52f
-                  logo.gravity = Gravity.CENTER
-                  header.addView(logo)
-
-                  val title = TextView(this)
-                  title.text = "Live Caption"
-                  title.textSize = 30f
-                  title.setTypeface(null, Typeface.BOLD)
-                  title.setTextColor(TEXT)
-                  title.gravity = Gravity.CENTER
-                  header.addView(title)
-
-                  val subtitle = TextView(this)
-                  subtitle.text = "ترجمة مباشرة لأي فيديو على جوالك 💬"
-                  subtitle.textSize = 14f
-                  subtitle.setTextColor(ACCENT)
-                  subtitle.gravity = Gravity.CENTER
-                  header.addView(subtitle)
-                  root.addView(header)
-
-                  val settingsCard = card()
-                  settingsCard.addView(sectionTitle("⚙️ الإعدادات"))
-                  settingsCard.addView(fieldLabel("🎧 لغة الفيديو (المصدر)"))
-                  settingsCard.addView(makeSpinner(srcNames, srcCodes, "src", ""))
-                  settingsCard.addView(fieldLabel("🌐 الترجمة إلى"))
-                  settingsCard.addView(makeSpinner(tgtNames, tgtCodes, "tgt", "ar"))
-
-                  settingsCard.addView(fieldLabel("🔠 حجم خط الترجمة"))
-                  val sizeLabel = TextView(this)
-                  sizeLabel.gravity = Gravity.CENTER
-                  sizeLabel.setTextColor(ACCENT)
-                  sizeLabel.textSize = 15f
-                  sizeLabel.setTypeface(null, Typeface.BOLD)
-                  val seek = SeekBar(this)
-                  seek.max = 18
-                  val savedSize = prefs.getInt("textSize", 22)
-                  seek.progress = savedSize - 16
-                  sizeLabel.text = savedSize.toString()
-                  seek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                      override fun onProgressChanged(sb: SeekBar?, progress: Int, fromUser: Boolean) {
-                          val v = progress + 16
-                          prefs.edit().putInt("textSize", v).apply()
-                          sizeLabel.text = v.toString()
-                      }
-                      override fun onStartTrackingTouch(sb: SeekBar?) { }
-                      override fun onStopTrackingTouch(sb: SeekBar?) { }
-                  })
-                  settingsCard.addView(seek)
-                  settingsCard.addView(sizeLabel)
-
-                  val accurate = CheckBox(this)
-                  accurate.text = "🎯 نموذج أدق (أبطأ شوي)"
-                  accurate.textSize = 14f
-                  accurate.setTextColor(TEXT)
-                  accurate.textDirection = View.TEXT_DIRECTION_RTL
-                  accurate.isChecked = prefs.getBoolean("accurate", false)
-                  accurate.setOnCheckedChangeListener { _, checked ->
-                      prefs.edit().putBoolean("accurate", checked).apply()
-                  }
-                  settingsCard.addView(accurate)
-
-                  val onlyTr = CheckBox(this)
-                  onlyTr.text = "🙈 عرض الترجمة فقط (إخفاء النص الأصلي)"
-                  onlyTr.textSize = 14f
-                  onlyTr.setTextColor(TEXT)
-                  onlyTr.textDirection = View.TEXT_DIRECTION_RTL
-                  onlyTr.isChecked = prefs.getBoolean("onlyTranslation", true)
-                  onlyTr.setOnCheckedChangeListener { _, checked ->
-                      prefs.edit().putBoolean("onlyTranslation", checked).apply()
-                  }
-                  settingsCard.addView(onlyTr)
-                  root.addView(settingsCard)
-
-                  val controlCard = card()
-                  controlCard.addView(sectionTitle("🎮 التحكم"))
-                  val start = Button(this)
-                  start.text = "▶️ ابدأ الترجمة"
-                  styleButton(start, GREEN)
-                  start.setOnClickListener { begin() }
-                  controlCard.addView(start)
-
-                  val stop = Button(this)
-                  stop.text = "⏹ إيقاف"
-                  styleButton(stop, RED)
-                  stop.setOnClickListener {
-                      stopService(Intent(this, CaptureService::class.java))
-                  }
-                  controlCard.addView(stop)
-
-                  val share = Button(this)
-                  share.text = "📤 مشاركة سجل الترجمة"
-                  styleButton(share, ACCENT)
-                  share.setOnClickListener { shareHistory() }
-                  controlCard.addView(share)
-                  root.addView(controlCard)
-
-                  val packsCard = card()
-                  addPackManager(packsCard)
-                  root.addView(packsCard)
-
-                  val infoCard = card()
-                  infoCard.addView(sectionTitle("ℹ️ ملاحظات"))
-                  val info = TextView(this)
-                  info.text = "🔊 الصوت بينسجّل من الجوال مباشرة (مش من المايك).\n🚫 بعض التطبيقات بتمنع تسجيل صوتها (مثل نتفليكس/شاهد) — مع هدول ما رح يطلع شي.\n📱 بأندرويد 14 وأحدث: بنافذة إذن التسجيل اختر «مشاركة الشاشة كاملة» مش تطبيق واحد.\n🛜 كل لغة بدها حزمة (~30MB) أول مرة، بعدها بدون نت."
-                  info.textSize = 13f
-                  info.setTextColor(MUTED)
-                  info.textDirection = View.TEXT_DIRECTION_RTL
-                  info.setLineSpacing(6f, 1.15f)
-                  infoCard.addView(info)
-                  root.addView(infoCard)
-
-                  setContentView(scroll)
-              }
-
-              private fun addPackManager(root: LinearLayout) {
-                  root.addView(sectionTitle("📦 حزم الترجمة"))
-                  val hint = TextView(this)
-                  hint.text = "حمّل اللغات اللي بتستخدمها مسبقًا حتى تشتغل الترجمة فورًا وبدون نت."
-                  hint.textSize = 12f
-                  hint.setTextColor(MUTED)
-                  hint.textDirection = View.TEXT_DIRECTION_RTL
-                  hint.setPadding(0, 0, 0, 10)
-                  root.addView(hint)
-                  for (i in tgtCodes.indices) {
-                      val code = tgtCodes[i]
-                      packNames[code] = tgtNames[i]
-                      val row = LinearLayout(this)
-                      row.orientation = LinearLayout.HORIZONTAL
-                      row.gravity = Gravity.CENTER_VERTICAL
-                      row.background = rounded(CARD_SOFT, 12f)
-                      row.setPadding(20, 6, 20, 6)
-                      val rp = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
-                      rp.setMargins(0, 5, 0, 5)
-                      row.layoutParams = rp
-                      val st = TextView(this)
-                      st.text = tgtNames[i] + ": …"
-                      st.textSize = 14f
-                      st.setTextColor(TEXT)
-                      st.textDirection = View.TEXT_DIRECTION_RTL
-                      st.layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-                      val btn = Button(this)
-                      btn.text = "⬇️"
-                      btn.textSize = 14f
-                      btn.background = rounded(ACCENT, 12f)
-                      btn.setTextColor(Color.WHITE)
-                      btn.setOnClickListener { downloadPack(code) }
-                      row.addView(st)
-                      row.addView(btn)
-                      root.addView(row)
-                      packStatuses[code] = st
-                  }
-              }
-
-              private fun refreshPacks() {
-                  if (packStatuses.isEmpty()) return
-                  RemoteModelManager.getInstance()
-                      .getDownloadedModels(TranslateRemoteModel::class.java)
-                      .addOnSuccessListener { models ->
-                          val langs = HashSet<String>()
-                          for (m in models) {
-                              langs.add(m.language)
-                          }
-                          for ((code, st) in packStatuses) {
-                              if (packState[code] == "downloading") continue
-                              st.text = packNames[code] + ": " + (if (langs.contains(code)) "✅ محمّلة" else "⬜ غير محمّلة")
-                          }
-                      }
-                      .addOnFailureListener {
-                          for ((code, st) in packStatuses) {
-                              if (packState[code] == "downloading") continue
-                              st.text = packNames[code] + ": ⚠️ ما قدرت فحص الحالة"
-                          }
-                      }
-              }
-
-              private fun downloadPack(code: String) {
-                  packState[code] = "downloading"
-                  packStatuses[code]?.text = packNames[code] + ": ⏳ عم حمّل… (خلي النت شغال)"
-                  val model = TranslateRemoteModel.Builder(code).build()
-                  RemoteModelManager.getInstance()
-                      .download(model, DownloadConditions.Builder().build())
-                      .addOnSuccessListener {
-                          packState[code] = "done"
-                          packStatuses[code]?.text = packNames[code] + ": ✅ محمّلة"
-                          Toast.makeText(this, "انحمّلت حزمة " + packNames[code], Toast.LENGTH_SHORT).show()
-                      }
-                      .addOnFailureListener { e ->
-                          packState.remove(code)
-                          packStatuses[code]?.text = packNames[code] + ": ❌ " + (e.message ?: "فشل التحميل")
-                      }
+                  setupControls()
+                  setupSpinners()
+                  setupPackManager()
               }
 
               override fun onResume() {
@@ -658,74 +1018,193 @@ jobs:
                   refreshPacks()
               }
 
+              private fun setupControls() {
+                  binding.btnStart.setOnClickListener { startWorkflow() }
+                  binding.btnStop.setOnClickListener {
+                      stopService(Intent(this, CaptureService::class.java))
+                  }
+                  binding.btnShare.setOnClickListener { shareHistory() }
+                  binding.btnClearHistory.setOnClickListener {
+                      val f = File(filesDir, "captions_history.txt")
+                      if (f.exists()) f.delete()
+                      Toast.makeText(this, "تم مسح السجل", Toast.LENGTH_SHORT).show()
+                  }
+
+                  val savedSize = prefs.getInt("textSize", 22)
+                  binding.seekTextSize.progress = savedSize - 16
+                  binding.tvSizeValue.text = "${savedSize}sp"
+                  binding.seekTextSize.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                      override fun onProgressChanged(sb: SeekBar?, progress: Int, fromUser: Boolean) {
+                          val v = progress + 16
+                          prefs.edit().putInt("textSize", v).apply()
+                          binding.tvSizeValue.text = "${v}sp"
+                      }
+                      override fun onStartTrackingTouch(sb: SeekBar?) {}
+                      override fun onStopTrackingTouch(sb: SeekBar?) {}
+                  })
+
+                  binding.cbAccurate.isChecked = prefs.getBoolean("accurate", false)
+                  binding.cbAccurate.setOnCheckedChangeListener { _, checked ->
+                      prefs.edit().putBoolean("accurate", checked).apply()
+                  }
+
+                  binding.cbOnlyTranslation.isChecked = prefs.getBoolean("onlyTranslation", true)
+                  binding.cbOnlyTranslation.setOnCheckedChangeListener { _, checked ->
+                      prefs.edit().putBoolean("onlyTranslation", checked).apply()
+                  }
+
+                  binding.etGeminiKey.setText(prefs.getString("geminiKey", ""))
+                  binding.etGeminiKey.addTextChangedListener(object : TextWatcher {
+                      override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                      override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+                      override fun afterTextChanged(s: Editable?) {
+                          prefs.edit().putString("geminiKey", s?.toString()?.trim() ?: "").apply()
+                      }
+                  })
+              }
+
+              private fun setupSpinners() {
+                  setupSingleSpinner(binding.spinnerSrc, srcNames, srcCodes, "src", "")
+                  setupSingleSpinner(binding.spinnerTgt, tgtNames, tgtCodes, "tgt", "ar")
+              }
+
+              private fun setupSingleSpinner(
+                  spinner: android.widget.Spinner,
+                  names: Array<String>,
+                  codes: Array<String>,
+                  prefKey: String,
+                  defaultCode: String
+              ) {
+                  val adapter = ArrayAdapter(this, android.R.layout.simple_spinner_item, names).apply {
+                      setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+                  }
+                  spinner.adapter = adapter
+                  val current = prefs.getString(prefKey, defaultCode) ?: defaultCode
+                  val idx = codes.indexOf(current)
+                  spinner.setSelection(if (idx >= 0) idx else 0)
+                  spinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+                      override fun onItemSelected(p: AdapterView<*>?, v: View?, pos: Int, id: Long) {
+                          prefs.edit().putString(prefKey, codes[pos]).apply()
+                      }
+                      override fun onNothingSelected(p: AdapterView<*>?) {}
+                  }
+              }
+
+              private fun setupPackManager() {
+                  val dp = resources.displayMetrics.density
+                  for (i in tgtCodes.indices) {
+                      val code = tgtCodes[i]
+                      val name = tgtNames[i]
+
+                      val row = LinearLayout(this).apply {
+                          orientation = LinearLayout.HORIZONTAL
+                          gravity = Gravity.CENTER_VERTICAL
+                          setBackgroundResource(R.drawable.bg_spinner)
+                          setPadding((12 * dp).toInt(), (6 * dp).toInt(), (12 * dp).toInt(), (6 * dp).toInt())
+                          layoutParams = LinearLayout.LayoutParams(
+                              LinearLayout.LayoutParams.MATCH_PARENT,
+                              LinearLayout.LayoutParams.WRAP_CONTENT
+                          ).apply { setMargins(0, (4 * dp).toInt(), 0, (4 * dp).toInt()) }
+                      }
+
+                      val tv = TextView(this).apply {
+                          text = "$name: ..."
+                          setTextColor(Color.WHITE)
+                          textDirection = View.TEXT_DIRECTION_RTL
+                          layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                      }
+
+                      val btn = Button(this).apply {
+                          text = "⬇️"
+                          setBackgroundColor(Color.TRANSPARENT)
+                          setOnClickListener { downloadPack(code, name) }
+                      }
+
+                      row.addView(tv)
+                      row.addView(btn)
+                      binding.packsContainer.addView(row)
+                      packStatuses[code] = tv
+                  }
+              }
+
+              private fun refreshPacks() {
+                  RemoteModelManager.getInstance()
+                      .getDownloadedModels(TranslateRemoteModel::class.java)
+                      .addOnSuccessListener { models ->
+                          val downloaded = models.map { it.language }.toSet()
+                          for (i in tgtCodes.indices) {
+                              val code = tgtCodes[i]
+                              if (packState[code] == "downloading") continue
+                              val status = if (downloaded.contains(code)) "✅ محمّلة" else "⬜ غير محمّلة"
+                              packStatuses[code]?.text = "${tgtNames[i]}: $status"
+                          }
+                      }
+              }
+
+              private fun downloadPack(code: String, name: String) {
+                  packState[code] = "downloading"
+                  packStatuses[code]?.text = "$name: ⏳ جاري التحميل..."
+                  val model = TranslateRemoteModel.Builder(code).build()
+                  RemoteModelManager.getInstance()
+                      .download(model, DownloadConditions.Builder().build())
+                      .addOnSuccessListener {
+                          packState[code] = "done"
+                          packStatuses[code]?.text = "$name: ✅ محمّلة"
+                      }
+                      .addOnFailureListener {
+                          packState.remove(code)
+                          packStatuses[code]?.text = "$name: ❌ فشل التحميل"
+                      }
+              }
+
               private fun shareHistory() {
                   val f = File(filesDir, "captions_history.txt")
                   if (!f.exists() || f.length() == 0L) {
-                      Toast.makeText(this, "ما في سجل بعد، شغّل الترجمة أول", Toast.LENGTH_LONG).show()
+                      Toast.makeText(this, "السجل فارغ حالياً", Toast.LENGTH_SHORT).show()
                       return
                   }
-                  var text = f.readText()
-                  if (text.length > 100000) text = text.takeLast(100000)
-                  val i = Intent(Intent.ACTION_SEND)
-                  i.type = "text/plain"
-                  i.putExtra(Intent.EXTRA_TEXT, text)
-                  startActivity(Intent.createChooser(i, "سجل الترجمة"))
+                  val text = f.readText().takeLast(100_000)
+                  val intent = Intent(Intent.ACTION_SEND).apply {
+                      type = "text/plain"
+                      putExtra(Intent.EXTRA_TEXT, text)
+                  }
+                  startActivity(Intent.createChooser(intent, "مشاركة سجل الترجمة"))
               }
 
-              private fun begin() {
+              private fun startWorkflow() {
                   if (!Settings.canDrawOverlays(this)) {
-                      Toast.makeText(this, "فعّل السماح بالعرض فوق التطبيقات، ثم ارجع واضغط ابدأ", Toast.LENGTH_LONG).show()
-                      startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + packageName)))
+                      Toast.makeText(this, "فعّل إذن الظهور فوق التطبيقات أولاً", Toast.LENGTH_LONG).show()
+                      startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
                       return
                   }
+
                   val needed = mutableListOf<String>()
-                  if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                  if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
                       needed.add(Manifest.permission.RECORD_AUDIO)
                   }
                   if (Build.VERSION.SDK_INT >= 33 &&
-                      checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                      ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
                       needed.add(Manifest.permission.POST_NOTIFICATIONS)
                   }
+
                   if (needed.isNotEmpty()) {
-                      requestPermissions(needed.toTypedArray(), reqPermissions)
+                      permissionLauncher.launch(needed.toTypedArray())
                   } else {
-                      askProjection()
+                      launchScreenCapture()
                   }
               }
 
-              override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
-                  super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-                  if (requestCode == reqPermissions) {
-                      if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
-                          askProjection()
-                      } else {
-                          Toast.makeText(this, "لازم تسمح بإذن الصوت", Toast.LENGTH_LONG).show()
-                      }
-                  }
-              }
-
-              private fun askProjection() {
+              private fun launchScreenCapture() {
                   val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-                  startActivityForResult(mpm.createScreenCaptureIntent(), reqProjection)
-              }
-
-              override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
-                  super.onActivityResult(requestCode, resultCode, data)
-                  if (requestCode == reqProjection && resultCode == RESULT_OK && data != null) {
-                      val i = Intent(this, CaptureService::class.java)
-                      i.putExtra("code", resultCode)
-                      i.putExtra("data", data)
-                      startForegroundService(i)
-                      Toast.makeText(this, "شغّل فيديو هلق 🎬", Toast.LENGTH_LONG).show()
-                  }
+                  projectionLauncher.launch(mpm.createScreenCaptureIntent())
               }
           }
-
           EOF
 
           cat > app/src/main/java/com/example/livecaption/CaptureService.kt <<'EOF'
           package com.example.livecaption
 
+          import android.annotation.SuppressLint
           import android.app.Notification
           import android.app.NotificationChannel
           import android.app.NotificationManager
@@ -735,7 +1214,6 @@ jobs:
           import android.content.Intent
           import android.content.SharedPreferences
           import android.content.pm.ServiceInfo
-          import android.graphics.Color
           import android.graphics.PixelFormat
           import android.media.AudioAttributes
           import android.media.AudioFormat
@@ -748,26 +1226,24 @@ jobs:
           import android.os.IBinder
           import android.os.Looper
           import android.view.Gravity
+          import android.view.LayoutInflater
+          import android.view.MotionEvent
           import android.view.View
           import android.view.WindowManager
-          import android.widget.LinearLayout
-          import android.widget.TextView
-          import com.google.android.gms.tasks.Tasks
-          import com.google.mlkit.common.model.DownloadConditions
-          import com.google.mlkit.nl.translate.TranslateLanguage
-          import com.google.mlkit.nl.translate.Translation
-          import com.google.mlkit.nl.translate.Translator
-          import com.google.mlkit.nl.translate.TranslatorOptions
+          import com.example.livecaption.databinding.ViewOverlayBinding
+          import kotlinx.coroutines.CoroutineScope
+          import kotlinx.coroutines.Dispatchers
+          import kotlinx.coroutines.Job
+          import kotlinx.coroutines.SupervisorJob
+          import kotlinx.coroutines.cancel
+          import kotlinx.coroutines.channels.Channel
+          import kotlinx.coroutines.delay
+          import kotlinx.coroutines.isActive
+          import kotlinx.coroutines.launch
           import java.io.File
           import java.text.SimpleDateFormat
           import java.util.Date
           import java.util.Locale
-          import java.net.HttpURLConnection
-          import java.net.URL
-          import java.net.URLEncoder
-          import java.util.concurrent.LinkedBlockingQueue
-          import java.util.concurrent.TimeUnit
-          import org.json.JSONArray
           import kotlin.math.sqrt
 
           class CaptureService : Service() {
@@ -775,129 +1251,102 @@ jobs:
               companion object {
                   const val ACTION_STOP = "com.example.livecaption.STOP"
                   const val ACTION_PAUSE = "com.example.livecaption.PAUSE"
-                  private const val CHANNEL_ID = "capture"
+                  private const val CHANNEL_ID = "capture_channel"
                   private const val SAMPLE_RATE = 16000
-                  private const val MODEL_TINY = "ggml-tiny-q5_1.bin"
-                  private const val MODEL_BASE = "ggml-base-q5_1.bin"
-                  private const val SPEECH_RMS = 120.0
+                  private const val SPEECH_RMS = 110.0
                   private const val FRAME_MS = 50
-                  private const val MAX_CHUNK_MS = 2500
-                  private const val MIN_CHUNK_MS = 400
-                  private const val FLUSH_SILENT_FRAMES = 6
-                  private const val STATUS_LEVEL_MS = 300L
-                  private const val SILENCE_HINT_MS = 8000L
-                  private const val GEMINI_MODEL = "gemini-flash-latest"
-                  private const val DOWNLOAD_TIMEOUT_SEC = 60L
-                  private const val TRANSLATE_TIMEOUT_SEC = 15L
-                  private const val WARMUP_TIMEOUT_SEC = 45L
+                  private const val MAX_CHUNK_MS = 5000
+                  private const val MIN_CHUNK_MS = 500
+                  private const val FLUSH_SILENT_FRAMES = 9
               }
 
-              data class Pending(val lang: String, val text: String, val whisperSec: Double)
+              data class PendingText(val lang: String, val text: String, val whisperSec: Double)
 
               private lateinit var prefs: SharedPreferences
-              private var srcLang = ""
-              private var tgtLang = "ar"
+              private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+              private val translationManager = TranslationManager()
+              private val uiHandler = Handler(Looper.getMainLooper())
 
               private var projection: MediaProjection? = null
               private var projectionCallback: MediaProjection.Callback? = null
               private var recorder: AudioRecord? = null
-              private var audioThread: Thread? = null
-              private var whisperThread: Thread? = null
-              private var translateThread: Thread? = null
-              @Volatile private var running = false
+
+              private var overlayBinding: ViewOverlayBinding? = null
+              private var overlayParams: WindowManager.LayoutParams? = null
+
+              private val audioChannel = Channel<FloatArray>(capacity = 2)
+              private val textChannel = Channel<PendingText>(capacity = 5)
+
               @Volatile private var paused = false
-
-              private var overlay: LinearLayout? = null
-              private var arabicView: TextView? = null
-              private var origView: TextView? = null
-              private var statusView: TextView? = null
-              private val ui = Handler(Looper.getMainLooper())
-
-              private val audioQueue = LinkedBlockingQueue<FloatArray>(2)
-              private val textQueue = LinkedBlockingQueue<Pending>(8)
-              private val translators = HashMap<String, Translator>()
-              private val mlkitFails = HashMap<String, Int>()
-              @Volatile private var lastEngine = ""
               @Volatile private var lastCaption = ""
-
-              @Volatile private var engineState = "جاري التحضير…"
-              private var lastLevelShown = 0L
-              private var lastSpeechAt = 0L
-              private var chunksDone = 0
-              private var readErrors = 0
-              private var zeroReads = 0L
+              private var captureJob: Job? = null
 
               override fun onBind(intent: Intent?): IBinder? = null
 
               override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-                  if (intent?.action == ACTION_STOP) {
-                      stopSelf()
-                      return START_NOT_STICKY
+                  when (intent?.action) {
+                      ACTION_STOP -> {
+                          stopSelf()
+                          return START_NOT_STICKY
+                      }
+                      ACTION_PAUSE -> {
+                          togglePause()
+                          return START_NOT_STICKY
+                      }
                   }
-                  if (intent?.action == ACTION_PAUSE) {
-                      togglePause()
-                      return START_NOT_STICKY
-                  }
-                  if (running || projection != null) return START_NOT_STICKY
+
+                  if (projection != null) return START_NOT_STICKY
 
                   prefs = getSharedPreferences("prefs", Context.MODE_PRIVATE)
-                  srcLang = prefs.getString("src", "") ?: ""
-                  tgtLang = prefs.getString("tgt", "ar") ?: "ar"
-
-                  startAsForeground()
+                  startForegroundNotification()
 
                   val code = intent?.getIntExtra("code", 0) ?: 0
                   val data: Intent? = if (Build.VERSION.SDK_INT >= 33) {
                       intent?.getParcelableExtra("data", Intent::class.java)
                   } else {
-                      intent?.getParcelableExtra<Intent>("data")
+                      @Suppress("DEPRECATION")
+                      intent?.getParcelableExtra("data")
                   }
+
                   if (data == null) {
                       stopSelf()
                       return START_NOT_STICKY
                   }
 
                   val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-                  val p = mpm.getMediaProjection(code, data)
+                  val proj = mpm.getMediaProjection(code, data)
                   val cb = object : MediaProjection.Callback() {
                       override fun onStop() {
                           stopSelf()
                       }
                   }
-                  p.registerCallback(cb, ui)
-                  projection = p
+                  proj.registerCallback(cb, uiHandler)
+                  projection = proj
                   projectionCallback = cb
 
-                  showOverlay()
-                  running = true
-                  startTranslate()
-                  startWhisper()
-                  startCapture()
+                  setupDraggableOverlay()
+                  startPipelines()
                   return START_NOT_STICKY
               }
 
               private fun togglePause() {
-                  if (!running) return
                   paused = !paused
                   if (paused) {
-                      try { recorder?.stop() } catch (e: Exception) { }
-                      engineState = "متوقف مؤقتًا"
-                      showStatus(engineState)
-                      showFinal("⏸ متوقف مؤقتًا", "")
+                      runCatching { recorder?.stop() }
+                      updateStatus("⏸ متوقف مؤقتاً")
                   } else {
-                      try { recorder?.startRecording() } catch (e: Exception) { }
-                      engineState = "مستمع…"
-                      showStatus(engineState)
-                      showFinal(if (lastCaption.isEmpty()) "▶️ الترجمة شغّالة" else lastCaption, "")
+                      runCatching { recorder?.startRecording() }
+                      updateStatus("🎧 مستمع...")
                   }
-                  startAsForeground()
+                  startForegroundNotification()
               }
 
-              private fun startAsForeground() {
+              private fun startForegroundNotification() {
                   val nm = getSystemService(NotificationManager::class.java)
                   nm.createNotificationChannel(
                       NotificationChannel(CHANNEL_ID, "Live Caption", NotificationManager.IMPORTANCE_LOW)
                   )
+
                   val stopIntent = PendingIntent.getService(
                       this, 0,
                       Intent(this, CaptureService::class.java).setAction(ACTION_STOP),
@@ -908,601 +1357,334 @@ jobs:
                       Intent(this, CaptureService::class.java).setAction(ACTION_PAUSE),
                       PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
                   )
+
                   val notification = Notification.Builder(this, CHANNEL_ID)
-                      .setContentTitle("Live Caption")
-                      .setContentText(if (paused) "متوقف مؤقتًا" else "الترجمة شغّالة")
+                      .setContentTitle("Live Caption Pro")
+                      .setContentText(if (paused) "الترجمة متوقفة مؤقتاً" else "جاري التقاط وترجمة الصوت")
                       .setSmallIcon(android.R.drawable.ic_btn_speak_now)
-                      .addAction(Notification.Action.Builder(
-                          android.R.drawable.ic_media_pause,
-                          if (paused) "استئناف" else "إيقاف مؤقت",
-                          pauseIntent
-                      ).build())
-                      .addAction(Notification.Action.Builder(
-                          android.R.drawable.ic_delete, "إيقاف", stopIntent
-                      ).build())
+                      .addAction(
+                          Notification.Action.Builder(
+                              android.R.drawable.ic_media_pause,
+                              if (paused) "استئناف" else "إيقاف مؤقت",
+                              pauseIntent
+                          ).build()
+                      )
+                      .addAction(
+                          Notification.Action.Builder(
+                              android.R.drawable.ic_delete,
+                              "إنهاء",
+                              stopIntent
+                          ).build()
+                      )
                       .build()
+
                   startForeground(1, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
               }
 
-              private fun showOverlay() {
-                  val box = LinearLayout(this)
-                  box.orientation = LinearLayout.VERTICAL
-                  box.setBackgroundColor(Color.argb(210, 0, 0, 0))
-                  box.setPadding(32, 24, 32, 24)
-
-                  val ar = TextView(this)
-                  ar.setTextColor(Color.WHITE)
-                  ar.gravity = Gravity.CENTER
-
-                  val orig = TextView(this)
-                  orig.setTextColor(Color.LTGRAY)
-                  orig.gravity = Gravity.CENTER
-                  orig.visibility = View.GONE
-
-                  val st = TextView(this)
-                  st.setTextColor(Color.rgb(255, 213, 79))
-                  st.textSize = 12f
-                  st.gravity = Gravity.CENTER
-                  st.textDirection = View.TEXT_DIRECTION_RTL
-
-                  box.addView(ar)
-                  box.addView(orig)
-                  box.addView(st)
-
+              @SuppressLint("ClickableViewAccessibility")
+              private fun setupDraggableOverlay() {
+                  val binding = ViewOverlayBinding.inflate(LayoutInflater.from(this))
                   val params = WindowManager.LayoutParams(
                       WindowManager.LayoutParams.MATCH_PARENT,
                       WindowManager.LayoutParams.WRAP_CONTENT,
                       WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
                       PixelFormat.TRANSLUCENT
-                  )
-                  params.gravity = Gravity.BOTTOM
-                  params.y = 120
+                  ).apply {
+                      gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+                      y = 140
+                  }
+
+                  binding.tvCloseOverlay.setOnClickListener { stopSelf() }
+
+                  var initialY = 0
+                  var initialTouchY = 0f
+                  binding.dragHandle.setOnTouchListener { _, event ->
+                      when (event.action) {
+                          MotionEvent.ACTION_DOWN -> {
+                              initialY = params.y
+                              initialTouchY = event.rawY
+                              true
+                          }
+                          MotionEvent.ACTION_MOVE -> {
+                              val deltaY = (initialTouchY - event.rawY).toInt()
+                              params.y = (initialY + deltaY).coerceAtLeast(20)
+                              val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+                              runCatching { wm.updateViewLayout(binding.root, params) }
+                              true
+                          }
+                          else -> false
+                      }
+                  }
 
                   val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
-                  wm.addView(box, params)
-                  overlay = box
-                  arabicView = ar
-                  origView = orig
-                  statusView = st
-                  showStatus(engineState)
-                  showFinal("⏳ جاري التحضير...", "")
+                  wm.addView(binding.root, params)
+                  overlayBinding = binding
+                  overlayParams = params
               }
 
-              private fun applySizes() {
-                  val size = prefs.getInt("textSize", 22).toFloat()
-                  arabicView?.textSize = size
-                  arabicView?.textDirection = if (tgtLang == "ar" || tgtLang == "fa") View.TEXT_DIRECTION_RTL else View.TEXT_DIRECTION_LTR
-                  origView?.textSize = (size - 7).coerceAtLeast(12f)
-              }
+              private fun startPipelines() {
+                  serviceScope.launch {
+                      for (item in textChannel) {
+                          val tgtLang = prefs.getString("tgt", "ar") ?: "ar"
+                          val geminiKey = prefs.getString("geminiKey", "") ?: ""
+                          val t0 = System.nanoTime()
 
-              private fun showFinal(ar: String, orig: String) {
-                  ui.post {
-                      applySizes()
-                      arabicView?.text = ar
-                      if (onlyTranslation()) {
-                          origView?.visibility = View.GONE
-                      } else {
-                          origView?.text = orig
-                          origView?.visibility = if (orig.isEmpty()) View.GONE else View.VISIBLE
-                      }
-                  }
-              }
-
-              private fun showPending(lang: String, orig: String) {
-                  ui.post {
-                      applySizes()
-                      if (onlyTranslation()) {
-                          origView?.visibility = View.GONE
-                          if (lastCaption.isEmpty()) {
-                              arabicView?.textDirection = View.TEXT_DIRECTION_RTL
-                              arabicView?.text = "⏳ عم ترجم…"
-                          }
-                      } else {
-                          origView?.textDirection = if (lang == "ar" || lang == "fa") View.TEXT_DIRECTION_RTL else View.TEXT_DIRECTION_LTR
-                          origView?.text = "🗣 " + lang + ": " + orig
-                          origView?.visibility = View.VISIBLE
-                          if (lastCaption.isEmpty()) {
-                              arabicView?.textDirection = View.TEXT_DIRECTION_LTR
-                              arabicView?.text = "⏳ " + orig
-                          }
-                      }
-                  }
-              }
-
-              private fun showUntranslated(p: Pending, err: String?) {
-                  ui.post {
-                      applySizes()
-                      if (onlyTranslation()) {
-                          if (lastCaption.isNotEmpty()) {
-                              arabicView?.text = lastCaption
-                          }
-                          origView?.visibility = View.GONE
-                      } else {
-                          arabicView?.textDirection = if (p.lang == "ar" || p.lang == "fa") View.TEXT_DIRECTION_RTL else View.TEXT_DIRECTION_LTR
-                          arabicView?.text = p.text
-                          origView?.text = "⚠️ ما انترجمت: " + (err ?: ("لغة غير مدعومة: " + p.lang))
-                          origView?.visibility = View.VISIBLE
-                      }
-                  }
-              }
-
-              private fun showStatus(s: String) {
-                  ui.post {
-                      statusView?.text = s
-                  }
-              }
-
-              private fun fmt(v: Double): String = String.format("%.1f", v)
-
-              private fun logCaption(line: String) {
-                  try {
-                      val ts = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
-                      File(filesDir, "captions_history.txt").appendText("[" + ts + "] " + line + "\n")
-                  } catch (e: Exception) { }
-              }
-
-              private fun prepareModel(name: String): Boolean {
-                  val out = File(filesDir, name)
-                  if (!out.exists() || out.length() < 10000000L) {
-                      val tmp = File(filesDir, name + ".tmp")
-                      assets.open(name).use { input ->
-                          tmp.outputStream().use { output -> input.copyTo(output) }
-                      }
-                      if (!tmp.renameTo(out)) return false
-                  }
-                  return Whisper.loadModel(out.absolutePath)
-              }
-
-              private fun isNoise(t: String): Boolean {
-                  val x = t.trim()
-                  if (x.length < 2) return true
-                  if (x.startsWith("[") && x.endsWith("]")) return true
-                  if (x.startsWith("(") && x.endsWith(")")) return true
-                  if (x.startsWith("♪")) return true
-                  return false
-              }
-
-              private fun translatorFor(lang: String): Translator? {
-                  val tag = TranslateLanguage.fromLanguageTag(lang) ?: return null
-                  val tgt = TranslateLanguage.fromLanguageTag(tgtLang) ?: TranslateLanguage.ARABIC
-                  synchronized(translators) {
-                      return translators.getOrPut(tag) {
-                          Translation.getClient(
-                              TranslatorOptions.Builder()
-                                  .setSourceLanguage(tag)
-                                  .setTargetLanguage(tgt)
-                                  .build()
+                          val res = translationManager.translate(
+                              rawSrcLang = item.lang,
+                              tgtLang = tgtLang,
+                              text = item.text,
+                              geminiApiKey = geminiKey,
+                              onStatus = { updateStatus(it) }
                           )
-                      }
-                  }
-              }
 
-              private fun translate(lang: String, text: String): String? {
-                  val tr = translatorFor(lang) ?: return null
-                  engineState = "⬇️ عم جهّز حزمة " + lang + "… (أول مرة بدها نت)"
-                  showStatus(engineState)
-                  Tasks.await(tr.downloadModelIfNeeded(DownloadConditions.Builder().build()), DOWNLOAD_TIMEOUT_SEC, TimeUnit.SECONDS)
-                  engineState = "🌐 عم ترجم…"
-                  showStatus(engineState)
-                  return Tasks.await(tr.translate(text), TRANSLATE_TIMEOUT_SEC, TimeUnit.SECONDS)
-              }
-
-              private fun translateOnline(lang: String, text: String): String? {
-                  val q = URLEncoder.encode(text, "UTF-8")
-                  val url = URL("https://translate.googleapis.com/translate_a/single?client=gtx&sl=" + lang + "&tl=" + tgtLang + "&dt=t&q=" + q)
-                  val conn = url.openConnection() as HttpURLConnection
-                  try {
-                      conn.connectTimeout = 8000
-                      conn.readTimeout = 8000
-                      conn.requestMethod = "GET"
-                      conn.setRequestProperty("User-Agent", "Mozilla/5.0")
-                      val body = conn.inputStream.bufferedReader().readText()
-                      val arr = JSONArray(body)
-                      val parts = arr.getJSONArray(0)
-                      val sb = StringBuilder()
-                      for (i in 0 until parts.length()) {
-                          val seg = parts.optJSONArray(i)
-                          if (seg != null && !seg.isNull(0)) {
-                              sb.append(seg.getString(0))
-                          }
-                      }
-                      val r = sb.toString().trim()
-                      return if (r.isEmpty()) null else r
-                  } finally {
-                      conn.disconnect()
-                  }
-              }
-
-              private fun translateGemini(lang: String, text: String): String? {
-                  if (BuildConfig.GEMINI_API_KEY.isEmpty()) return null
-                  val prompt = "Translate the following text from language code " + lang + " to language code " + tgtLang + ". Output only the translation, no quotes, no explanations, no notes.\n\n" + text
-                  val part = org.json.JSONObject().put("text", prompt)
-                  val content = org.json.JSONObject().put("parts", JSONArray().put(part))
-                  val body = org.json.JSONObject()
-                  body.put("contents", JSONArray().put(content))
-                  body.put("generationConfig", org.json.JSONObject().put("temperature", 0.0).put("maxOutputTokens", 300))
-                  val url = URL("https://generativelanguage.googleapis.com/v1beta/models/" + GEMINI_MODEL + ":generateContent?key=" + BuildConfig.GEMINI_API_KEY)
-                  val conn = url.openConnection() as HttpURLConnection
-                  try {
-                      conn.requestMethod = "POST"
-                      conn.connectTimeout = 8000
-                      conn.readTimeout = 12000
-                      conn.setRequestProperty("Content-Type", "application/json")
-                      conn.doOutput = true
-                      conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
-                      val rc = conn.responseCode
-                      if (rc == 429) {
-                          throw Exception("429")
-                      }
-                      if (rc != 200) {
-                          throw Exception("HTTP " + rc)
-                      }
-                      val resp = conn.inputStream.bufferedReader().readText()
-                      val obj = org.json.JSONObject(resp)
-                      val partsArr = obj.getJSONArray("candidates").getJSONObject(0).getJSONObject("content").getJSONArray("parts")
-                      val sb = StringBuilder()
-                      for (i in 0 until partsArr.length()) {
-                          sb.append(partsArr.getJSONObject(i).optString("text"))
-                      }
-                      val r = sb.toString().trim()
-                      return if (r.isEmpty()) null else r
-                  } finally {
-                      conn.disconnect()
-                  }
-              }
-
-              private fun translateSmart(lang: String, text: String): String? {
-                  val fails = mlkitFails[lang] ?: 0
-                  if (fails < 2 && translatorFor(lang) != null) {
-                      try {
-                          val r = translate(lang, text)
-                          mlkitFails.remove(lang)
-                          lastEngine = "على الجهاز 📴"
-                          return r
-                      } catch (e: Exception) {
-                          mlkitFails[lang] = fails + 1
-                          engineState = "⚠️ ترجمة الجهاز فشلت، بجرب Gemini…"
-                          showStatus(engineState)
-                      }
-                  }
-                  if (BuildConfig.GEMINI_API_KEY.isNotEmpty()) {
-                      try {
-                          engineState = "✨ Gemini عم يترجم…"
-                          showStatus(engineState)
-                          val r = translateGemini(lang, text)
-                          if (r != null) {
-                              lastEngine = "Gemini ✨"
-                              return r
-                          }
-                      } catch (e: Exception) {
-                          val msg = e.message ?: "؟"
-                          engineState = if (msg.contains("429")) {
-                              "⚠️ Gemini: ضغط على الحصة المجانية (429)، بكمل بالاحتياطي…"
+                          val tSec = (System.nanoTime() - t0) / 1_000_000_000.0
+                          if (res != null) {
+                              lastCaption = res.text
+                              appendHistory(res.text)
+                              updateCaption(res.text, item.text)
+                              updateStatus("✅ ${res.engine} | ⏱ ${"%.1f".format(item.whisperSec + tSec)}s")
                           } else {
-                              "⚠️ Gemini: " + msg + "، بكمل بالاحتياطي…"
+                              updateCaption(item.text, "⚠️ تعذرت الترجمة (${item.lang})")
                           }
-                          showStatus(engineState)
                       }
                   }
-                  engineState = "🌐 عم ترجم بالمترجم الاحتياطي…"
-                  showStatus(engineState)
-                  val r = translateOnline(lang, text)
-                  if (r != null) {
-                      lastEngine = "احتياطي 🌐"
-                  }
-                  return r
-              }
 
-              private fun onlyTranslation(): Boolean = prefs.getBoolean("onlyTranslation", true)
+                  serviceScope.launch {
+                      val accurate = prefs.getBoolean("accurate", false)
+                      val modelName = if (accurate) "ggml-base-q5_1.bin" else "ggml-tiny-q5_1.bin"
 
-              private fun startTranslate() {
-                  translateThread = Thread {
-                      try {
-                          val warmLang = if (srcLang.isNotEmpty()) srcLang else "en"
-                          if (warmLang != tgtLang) {
-                              val warm = translatorFor(warmLang)
-                              if (warm != null) {
-                                  try {
-                                      engineState = "⬇️ عم حمّل حزمة " + warmLang + "…"
-                                      showStatus(engineState)
-                                      Tasks.await(warm.downloadModelIfNeeded(DownloadConditions.Builder().build()), WARMUP_TIMEOUT_SEC, TimeUnit.SECONDS)
-                                      Tasks.await(warm.translate("hello"), TRANSLATE_TIMEOUT_SEC, TimeUnit.SECONDS)
-                                  } catch (e: Exception) {
-                                      engineState = "⚠️ حزمة اللغة محتاجة نت أول مرة (" + (e.message ?: "؟") + ")"
-                                      showStatus(engineState)
-                                  }
-                              }
-                          }
-                      } catch (e: Exception) { }
-                      while (running) {
-                          val p: Pending
-                          try {
-                              p = textQueue.take()
-                          } catch (e: InterruptedException) {
-                              break
-                          }
+                      updateStatus("⏳ جاري تحميل نموذج الصوت...")
+                      if (!prepareWhisperModel(modelName)) {
+                          updateCaption("❌ فشل تحميل نموذج الصوت", "")
+                          return@launch
+                      }
+
+                      updateStatus("🎧 جاهز (${if (accurate) "Base" else "Tiny"})")
+                      startAudioCapture()
+
+                      for (samples in audioChannel) {
+                          val srcLang = prefs.getString("src", "") ?: ""
+                          val tgtLang = prefs.getString("tgt", "ar") ?: "ar"
+
+                          updateStatus("⚙️ جاري تحليل الكلام...")
                           val t0 = System.nanoTime()
-                          var out: String? = null
-                          var err: String? = null
-                          try {
-                              out = translateSmart(p.lang, p.text)
-                          } catch (e: Exception) {
-                              out = null
-                              err = e.message
-                          }
-                          if (out == null && err == null) {
-                              err = "ما وصلت نتيجة ترجمة"
-                          }
-                          val tSec = (System.nanoTime() - t0) / 1000000000.0
-                          if (out != null) {
-                              lastCaption = out
-                              logCaption(out)
-                              engineState = "✅ " + lastEngine + " | ⏱ " + fmt(tSec) + "s"
-                              showFinal(out, p.text + "   ⏱ " + fmt(p.whisperSec) + "s + " + fmt(tSec) + "s")
-                              showStatus(engineState)
-                          } else {
-                              engineState = "خطأ ترجمة: " + (err ?: "اللغة " + p.lang + " غير مدعومة")
-                              showStatus(engineState)
-                              showUntranslated(p, err)
-                          }
-                      }
-                  }
-                  translateThread?.start()
-              }
+                          val raw = Whisper.transcribe(samples, srcLang)
+                          val wSec = (System.nanoTime() - t0) / 1_000_000_000.0
 
-              private fun startWhisper() {
-                  val accurate = prefs.getBoolean("accurate", false)
-                  val modelName = if (accurate) MODEL_BASE else MODEL_TINY
-                  whisperThread = Thread {
-                      var loaded = false
-                      try {
-                          loaded = prepareModel(modelName)
-                      } catch (e: Exception) {
-                          loaded = false
-                          engineState = "خطأ تحميل النموذج: " + (e.message ?: "؟")
-                      }
-                      if (!loaded) {
-                          showStatus(engineState)
-                          showFinal("خطأ: ما انحمل نموذج الصوت", "")
-                          return@Thread
-                      }
-                      engineState = "مستمع…"
-                      showStatus(engineState)
-                      showFinal("🎧 جاهز (" + (if (accurate) "دقيق" else "سريع") + ")، شغّل فيديو", "")
-
-                      while (running) {
-                          val samples: FloatArray
-                          try {
-                              samples = audioQueue.take()
-                          } catch (e: InterruptedException) {
-                              break
-                          }
-
-                          chunksDone++
-                          engineState = "⚙️ عم حلّل المقطع " + chunksDone + "…"
-                          showStatus(engineState)
-
-                          var raw: ByteArray? = null
-                          val t0 = System.nanoTime()
-                          try {
-                              raw = Whisper.transcribe(samples, srcLang)
-                          } catch (e: Exception) {
-                              raw = null
-                              engineState = "خطأ تحليل: " + (e.message ?: "؟")
-                              showStatus(engineState)
-                          }
-                          val wSec = (System.nanoTime() - t0) / 1000000000.0
-                          if (raw == null) continue
-
-                          val s = String(raw, Charsets.UTF_8)
-                          val sep = s.indexOf('|')
+                          val decoded = String(raw, Charsets.UTF_8)
+                          val sep = decoded.indexOf('|')
                           if (sep < 0) continue
-                          val lang = s.substring(0, sep)
-                          val text = s.substring(sep + 1).trim()
 
-                          if (text.isEmpty()) {
-                              engineState = "🗣 (ما في كلام بالمقطع، ⏱ " + fmt(wSec) + "s)"
-                              showStatus(engineState)
+                          val detectedLang = decoded.substring(0, sep)
+                          val text = decoded.substring(sep + 1).trim()
+
+                          if (text.isEmpty() || isNoise(text)) {
+                              updateStatus("🎧 مستمع...")
                               continue
                           }
-                          engineState = "🗣 سمعت: " + text.take(60)
-                          showStatus(engineState)
 
-                          if (isNoise(text)) continue
-
-                          if (lang == tgtLang) {
+                          if (detectedLang == tgtLang) {
                               lastCaption = text
-                              lastEngine = "نفس اللغة"
-                              logCaption(text)
-                              showFinal(text, "⏱ " + fmt(wSec) + "s")
+                              appendHistory(text)
+                              updateCaption(text, "")
+                              updateStatus("✅ مباشر | ⏱ ${"%.1f".format(wSec)}s")
                               continue
                           }
 
-                          showPending(lang, text)
-                          val p = Pending(lang, text, wSec)
-                          if (!textQueue.offer(p)) {
-                              textQueue.poll()
-                              textQueue.offer(p)
+                          if (prefs.getBoolean("onlyTranslation", true)) {
+                              updateStatus("⏳ جاري ترجمة: ${text.take(35)}...")
+                          } else {
+                              updateCaption(lastCaption.ifEmpty { "⏳ ..." }, "🗣 $text")
                           }
+
+                          textChannel.trySend(PendingText(detectedLang, text, wSec))
                       }
                   }
-                  whisperThread?.start()
               }
 
-              private fun submit(chunk: ShortArray, len: Int) {
-                  val f = FloatArray(len) { i -> chunk[i] / 32768f }
-                  if (!audioQueue.offer(f)) {
-                      audioQueue.poll()
-                      audioQueue.offer(f)
-                  }
-              }
-
-              private fun startCapture() {
-                  try {
+              private fun startAudioCapture() {
+                  captureJob = serviceScope.launch(Dispatchers.IO) {
                       val config = AudioPlaybackCaptureConfiguration.Builder(projection!!)
                           .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
                           .addMatchingUsage(AudioAttributes.USAGE_GAME)
                           .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
                           .build()
+
                       val format = AudioFormat.Builder()
                           .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
                           .setSampleRate(SAMPLE_RATE)
                           .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
                           .build()
+
                       val minBuf = AudioRecord.getMinBufferSize(
                           SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT
                       )
-                      val bufBytes = maxOf(minBuf, 4096) * 4
                       val rec = AudioRecord.Builder()
                           .setAudioFormat(format)
-                          .setBufferSizeInBytes(bufBytes)
+                          .setBufferSizeInBytes(maxOf(minBuf, 4096) * 4)
                           .setAudioPlaybackCaptureConfig(config)
                           .build()
+
                       if (rec.state != AudioRecord.STATE_INITIALIZED) {
-                          engineState = "خطأ: مسجّل الصوت ما انبنى"
-                          showStatus(engineState)
-                          showFinal("خطأ: ما قدرت سجّل صوت الجوال", "جرّب أعد تشغيل الجوال، وتأكد من إذن المايكروفون للتطبيق")
-                          return
-                      }
-                      recorder = rec
-                      rec.startRecording()
-                      if (rec.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
-                          engineState = "خطأ: التسجيل ما بلّش"
-                          showStatus(engineState)
-                          showFinal("خطأ: التسجيل ما بلّش", "أغلق أي تطبيق تاني عم يستخدم المايك وجرب من جديد")
-                          return
+                          updateCaption("❌ تعذر تهيئة التقاط الصوت", "تأكد من منح الإذن")
+                          return@launch
                       }
 
-                      lastSpeechAt = System.currentTimeMillis()
-                      audioThread = Thread {
-                          try {
-                              val frame = ShortArray(SAMPLE_RATE * FRAME_MS / 1000)
-                              val chunk = ShortArray(SAMPLE_RATE * (MAX_CHUNK_MS / 1000 + 1))
-                              var len = 0
-                              var inSpeech = false
-                              var silent = 0
-                              val minLen = SAMPLE_RATE * MIN_CHUNK_MS / 1000
-                              val maxLen = SAMPLE_RATE * MAX_CHUNK_MS / 1000
-                              while (running) {
-                                  if (paused) {
-                                      len = 0
-                                      inSpeech = false
-                                      silent = 0
-                                      try { Thread.sleep(100) } catch (e: Exception) { }
-                                      continue
-                                  }
-                                  val n = rec.read(frame, 0, frame.size)
-                                  if (n <= 0) {
-                                      if (n < 0) {
-                                          readErrors++
-                                          engineState = "خطأ قراءة صوت (" + n + ") x" + readErrors
-                                          showStatus(engineState)
-                                      } else {
-                                          zeroReads++
-                                          if (zeroReads == 75L) {
-                                              showStatus("⚠️ التسجيل شغّال بس ما عم يوصل صوت — جرّب أعد التشغيل من زر ابدأ واختر «مشاركة الشاشة كاملة»")
-                                          }
-                                      }
-                                      try { Thread.sleep(20) } catch (e: Exception) { }
-                                      continue
-                                  }
-                                  zeroReads = 0
-                                  var sum = 0.0
-                                  for (i in 0 until n) {
-                                      val v = frame[i].toDouble()
-                                      sum += v * v
-                                  }
-                                  val rms = sqrt(sum / n)
-                                  val now = System.currentTimeMillis()
-                                  if (rms > SPEECH_RMS) {
-                                      inSpeech = true
-                                      silent = 0
-                                      lastSpeechAt = now
-                                  } else if (inSpeech) {
-                                      silent++
-                                  }
-                                  if (now - lastLevelShown >= STATUS_LEVEL_MS) {
-                                      lastLevelShown = now
-                                      val levelLine = "🔊 " + rms.toInt() + " | " + engineState
-                                      if (now - lastSpeechAt > SILENCE_HINT_MS && !inSpeech) {
-                                          showStatus(levelLine + "\n⚠️ واصلني صمت بس: جرّب يوتيوب أو ارفع الصوت. بعض التطبيقات بتمنع تسجيل صوتها (نتفليكس/شاهد)، وبأندرويد 14+ لازم تختار «مشاركة الشاشة كاملة» بنافذة الإذن.")
-                                      } else {
-                                          showStatus(levelLine)
-                                      }
-                                  }
-                                  if (inSpeech) {
-                                      System.arraycopy(frame, 0, chunk, len, n)
-                                      len += n
-                                      val pauseFlush = silent >= FLUSH_SILENT_FRAMES && len >= minLen
-                                      if (pauseFlush || len >= maxLen) {
-                                          submit(chunk, len)
-                                          len = 0
-                                          inSpeech = false
-                                          silent = 0
-                                      }
-                                  }
+                      recorder = rec
+                      rec.startRecording()
+
+                      val frame = ShortArray(SAMPLE_RATE * FRAME_MS / 1000)
+                      val chunk = ShortArray(SAMPLE_RATE * (MAX_CHUNK_MS / 1000 + 1))
+                      var len = 0
+                      var inSpeech = false
+                      var silentFrames = 0
+
+                      val minLen = SAMPLE_RATE * MIN_CHUNK_MS / 1000
+                      val maxLen = SAMPLE_RATE * MAX_CHUNK_MS / 1000
+
+                      while (isActive) {
+                          if (paused) {
+                              len = 0
+                              inSpeech = false
+                              silentFrames = 0
+                              delay(100)
+                              continue
+                          }
+
+                          val read = rec.read(frame, 0, frame.size)
+                          if (read <= 0) {
+                              delay(20)
+                              continue
+                          }
+
+                          var sum = 0.0
+                          for (i in 0 until read) {
+                              val v = frame[i].toDouble()
+                              sum += v * v
+                          }
+                          val rms = sqrt(sum / read)
+
+                          if (rms > SPEECH_RMS) {
+                              inSpeech = true
+                              silentFrames = 0
+                          } else if (inSpeech) {
+                              silentFrames++
+                          }
+
+                          if (inSpeech) {
+                              System.arraycopy(frame, 0, chunk, len, read)
+                              len += read
+                              val shouldFlush = (silentFrames >= FLUSH_SILENT_FRAMES && len >= minLen) || len >= maxLen
+                              if (shouldFlush) {
+                                  val floatSamples = FloatArray(len) { idx -> chunk[idx] / 32768f }
+                                  audioChannel.trySend(floatSamples)
+                                  len = 0
+                                  inSpeech = false
+                                  silentFrames = 0
                               }
-                          } catch (e: Exception) {
-                              engineState = "خطأ خيط الصوت: " + (e.message ?: "؟")
-                              showStatus(engineState)
                           }
                       }
-                      audioThread?.start()
-                  } catch (e: Exception) {
-                      engineState = "خطأ التقاط: " + (e.message ?: "؟")
-                      showStatus(engineState)
-                      showFinal("خطأ: " + e.message, "")
+                  }
+              }
+
+              private fun prepareWhisperModel(name: String): Boolean {
+                  val out = File(filesDir, name)
+                  if (!out.exists() || out.length() < 10_000_000L) {
+                      val tmp = File(filesDir, "$name.tmp")
+                      runCatching {
+                          assets.open(name).use { input ->
+                              tmp.outputStream().use { output -> input.copyTo(output) }
+                          }
+                          tmp.renameTo(out)
+                      }
+                  }
+                  return out.exists() && Whisper.loadModel(out.absolutePath)
+              }
+
+              private fun isNoise(t: String): Boolean {
+                  val x = t.trim()
+                  return x.length < 2 ||
+                      (x.startsWith("[") && x.endsWith("]")) ||
+                      (x.startsWith("(") && x.endsWith(")")) ||
+                      x.startsWith("♪")
+              }
+
+              private fun updateStatus(status: String) {
+                  uiHandler.post {
+                      overlayBinding?.tvStatus?.text = status
+                  }
+              }
+
+              private fun updateCaption(translated: String, original: String) {
+                  uiHandler.post {
+                      val b = overlayBinding ?: return@post
+                      val size = prefs.getInt("textSize", 22).toFloat()
+                      val tgtLang = prefs.getString("tgt", "ar") ?: "ar"
+                      val onlyTr = prefs.getBoolean("onlyTranslation", true)
+
+                      b.tvTranslated.textSize = size
+                      b.tvTranslated.textDirection = if (tgtLang == "ar" || tgtLang == "fa") {
+                          View.TEXT_DIRECTION_RTL
+                      } else {
+                          View.TEXT_DIRECTION_LTR
+                      }
+                      b.tvTranslated.text = translated
+
+                      if (onlyTr || original.isEmpty()) {
+                          b.tvOriginal.visibility = View.GONE
+                      } else {
+                          b.tvOriginal.textSize = (size - 7f).coerceAtLeast(12f)
+                          b.tvOriginal.text = original
+                          b.tvOriginal.visibility = View.VISIBLE
+                      }
+                  }
+              }
+
+              private fun appendHistory(line: String) {
+                  runCatching {
+                      val ts = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
+                      File(filesDir, "captions_history.txt").appendText("[$ts] $line\n")
                   }
               }
 
               override fun onDestroy() {
-                  running = false
-                  whisperThread?.interrupt()
-                  translateThread?.interrupt()
-                  try { audioThread?.join(500) } catch (e: Exception) { }
-                  try { whisperThread?.join(500) } catch (e: Exception) { }
-                  try { translateThread?.join(500) } catch (e: Exception) { }
-                  try { recorder?.stop() } catch (e: Exception) { }
+                  serviceScope.cancel()
+                  audioChannel.close()
+                  textChannel.close()
+                  runCatching { recorder?.stop() }
                   recorder?.release()
                   recorder = null
-                  audioQueue.clear()
-                  textQueue.clear()
-                  synchronized(translators) {
-                      translators.values.forEach {
-                          try { it.close() } catch (e: Exception) { }
-                      }
-                      translators.clear()
-                  }
+                  translationManager.close()
+                  Whisper.freeModel()
+
                   projectionCallback?.let { projection?.unregisterCallback(it) }
                   projection?.stop()
                   projection = null
-                  overlay?.let {
-                      try {
-                          (getSystemService(Context.WINDOW_SERVICE) as WindowManager).removeView(it)
-                      } catch (e: Exception) { }
+
+                  overlayBinding?.root?.let { view ->
+                      runCatching {
+                          (getSystemService(Context.WINDOW_SERVICE) as WindowManager).removeView(view)
+                      }
                   }
-                  overlay = null
+                  overlayBinding = null
                   super.onDestroy()
               }
           }
-
           EOF
 
-      - name: Build debug APK
-        env:
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      - name: Build Debug APK
         run: gradle assembleDebug --no-daemon
 
-      - name: Save APK as artifact
+      - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: LiveCaption-apk
           path: app/build/outputs/apk/debug/app-debug.apk
 
-      - name: Publish APK as release
+      - name: Publish Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: build-${{ github.run_number }}
-          name: LiveCaption build ${{ github.run_number }}
+          name: LiveCaption Pro v1.2 (Build ${{ github.run_number }})
           files: app/build/outputs/apk/debug/app-debug.apk
