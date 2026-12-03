@@ -109,12 +109,19 @@ jobs:
               namespace = "com.example.livecaption"
               compileSdk = 34
 
+              buildFeatures {
+                  buildConfig = true
+              }
+
               defaultConfig {
                   applicationId = "com.example.livecaption"
                   minSdk = 29
                   targetSdk = 34
-                  versionCode = 8
-                  versionName = "0.8"
+                  versionCode = 11
+                  versionName = "1.1"
+
+                  val geminiKey = System.getenv("GEMINI_API_KEY") ?: ""
+                  buildConfigField("String", "GEMINI_API_KEY", "\"" + geminiKey + "\"")
 
                   ndk {
                       abiFilters.add("arm64-v8a")
@@ -274,7 +281,7 @@ jobs:
 
               <application
                   android:label="Live Caption"
-                  android:theme="@android:style/Theme.DeviceDefault.Light">
+                  android:theme="@android:style/Theme.Material.NoActionBar">
 
                   <activity
                       android:name=".MainActivity"
@@ -318,6 +325,7 @@ jobs:
           import android.content.pm.PackageManager
           import android.graphics.Color
           import android.graphics.Typeface
+          import android.graphics.drawable.GradientDrawable
           import android.media.projection.MediaProjectionManager
           import android.net.Uri
           import android.os.Build
@@ -334,34 +342,95 @@ jobs:
           import android.widget.Spinner
           import android.widget.TextView
           import android.widget.Toast
+          import com.google.mlkit.common.model.DownloadConditions
+          import com.google.mlkit.common.model.RemoteModelManager
+          import com.google.mlkit.nl.translate.TranslateRemoteModel
           import java.io.File
 
           class MainActivity : Activity() {
 
+              companion object {
+                  private val BG = Color.rgb(15, 17, 21)
+                  private val CARD = Color.rgb(27, 31, 39)
+                  private val CARD_SOFT = Color.rgb(36, 41, 52)
+                  private val ACCENT = Color.rgb(92, 141, 255)
+                  private val GREEN = Color.rgb(52, 168, 83)
+                  private val RED = Color.rgb(229, 57, 53)
+                  private val ORANGE = Color.rgb(255, 152, 0)
+                  private val TEXT = Color.rgb(242, 244, 248)
+                  private val MUTED = Color.rgb(154, 163, 178)
+              }
+
               private val reqProjection = 100
               private val reqPermissions = 101
 
-              private val srcNames = arrayOf("اكتشاف تلقائي", "الإنجليزية", "الألمانية", "التركية", "الفرنسية", "الإسبانية", "الإيطالية", "الروسية", "العربية", "الهولندية", "البولندية", "البرتغالية", "الأوكرانية", "الفارسية", "الهندية", "اليابانية", "الكورية", "الصينية")
+              private val srcNames = arrayOf("🌍 اكتشاف تلقائي", "🇬🇧 الإنجليزية", "🇩🇪 الألمانية", "🇹🇷 التركية", "🇫🇷 الفرنسية", "🇪🇸 الإسبانية", "🇮🇹 الإيطالية", "🇷🇺 الروسية", "🇸🇦 العربية", "🇳🇱 الهولندية", "🇵🇱 البولندية", "🇵🇹 البرتغالية", "🇺🇦 الأوكرانية", "🇮🇷 الفارسية", "🇮🇳 الهندية", "🇯🇵 اليابانية", "🇰🇷 الكورية", "🇨🇳 الصينية")
               private val srcCodes = arrayOf("", "en", "de", "tr", "fr", "es", "it", "ru", "ar", "nl", "pl", "pt", "uk", "fa", "hi", "ja", "ko", "zh")
-              private val tgtNames = arrayOf("العربية", "الإنجليزية", "الألمانية", "التركية", "الفرنسية", "الإسبانية", "الإيطالية", "الروسية", "الهولندية", "البولندية", "البرتغالية", "الأوكرانية", "الفارسية", "الهندية", "اليابانية", "الكورية", "الصينية")
+              private val tgtNames = arrayOf("🇸🇦 العربية", "🇬🇧 الإنجليزية", "🇩🇪 الألمانية", "🇹🇷 التركية", "🇫🇷 الفرنسية", "🇪🇸 الإسبانية", "🇮🇹 الإيطالية", "🇷🇺 الروسية", "🇳🇱 الهولندية", "🇵🇱 البولندية", "🇵🇹 البرتغالية", "🇺🇦 الأوكرانية", "🇮🇷 الفارسية", "🇮🇳 الهندية", "🇯🇵 اليابانية", "🇰🇷 الكورية", "🇨🇳 الصينية")
               private val tgtCodes = arrayOf("ar", "en", "de", "tr", "fr", "es", "it", "ru", "nl", "pl", "pt", "uk", "fa", "hi", "ja", "ko", "zh")
 
               private lateinit var prefs: SharedPreferences
+              private val packStatuses = HashMap<String, TextView>()
+              private val packNames = HashMap<String, String>()
+              private val packState = HashMap<String, String>()
 
-              private fun label(text: String): TextView {
+              private fun rounded(color: Int, radiusDp: Float): GradientDrawable {
+                  val g = GradientDrawable()
+                  g.setColor(color)
+                  g.cornerRadius = radiusDp * resources.displayMetrics.density
+                  return g
+              }
+
+              private fun card(): LinearLayout {
+                  val c = LinearLayout(this)
+                  c.orientation = LinearLayout.VERTICAL
+                  c.background = rounded(CARD, 20f)
+                  val p = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+                  p.setMargins(0, 12, 0, 12)
+                  c.layoutParams = p
+                  c.setPadding(30, 26, 30, 26)
+                  return c
+              }
+
+              private fun sectionTitle(text: String): TextView {
                   val t = TextView(this)
                   t.text = text
-                  t.textSize = 15f
+                  t.textSize = 17f
                   t.setTypeface(null, Typeface.BOLD)
+                  t.setTextColor(TEXT)
                   t.textDirection = View.TEXT_DIRECTION_RTL
-                  t.setPadding(0, 28, 0, 8)
+                  t.setPadding(0, 0, 0, 10)
                   return t
+              }
+
+              private fun fieldLabel(text: String): TextView {
+                  val t = TextView(this)
+                  t.text = text
+                  t.textSize = 13f
+                  t.setTextColor(MUTED)
+                  t.textDirection = View.TEXT_DIRECTION_RTL
+                  t.setPadding(0, 14, 0, 6)
+                  return t
+              }
+
+              private fun styleButton(b: Button, color: Int) {
+                  b.background = rounded(color, 16f)
+                  b.setTextColor(Color.WHITE)
+                  b.textSize = 16f
+                  b.setTypeface(null, Typeface.BOLD)
+                  b.setPadding(0, 20, 0, 20)
+                  val p = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+                  p.setMargins(0, 10, 0, 10)
+                  b.layoutParams = p
               }
 
               private fun makeSpinner(names: Array<String>, codes: Array<String>, prefKey: String, defaultCode: String): Spinner {
                   val s = Spinner(this)
-                  val ad = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, names)
+                  val ad = ArrayAdapter(this, android.R.layout.simple_spinner_item, names)
+                  ad.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
                   s.adapter = ad
+                  s.background = rounded(CARD_SOFT, 12f)
+                  s.setPadding(20, 10, 20, 10)
                   val current = prefs.getString(prefKey, defaultCode) ?: defaultCode
                   val idx = codes.indexOf(current)
                   s.setSelection(if (idx >= 0) idx else 0)
@@ -379,35 +448,52 @@ jobs:
                   prefs = getSharedPreferences("prefs", Context.MODE_PRIVATE)
 
                   val scroll = ScrollView(this)
+                  scroll.setBackgroundColor(BG)
                   val root = LinearLayout(this)
                   root.orientation = LinearLayout.VERTICAL
-                  root.setPadding(48, 48, 48, 48)
+                  root.setPadding(36, 40, 36, 40)
                   scroll.addView(root)
 
+                  val header = LinearLayout(this)
+                  header.orientation = LinearLayout.VERTICAL
+                  header.gravity = Gravity.CENTER
+                  header.setPadding(0, 10, 0, 24)
+
+                  val logo = TextView(this)
+                  logo.text = "🎬"
+                  logo.textSize = 52f
+                  logo.gravity = Gravity.CENTER
+                  header.addView(logo)
+
                   val title = TextView(this)
-                  title.text = "🎬 Live Caption"
-                  title.textSize = 26f
+                  title.text = "Live Caption"
+                  title.textSize = 30f
                   title.setTypeface(null, Typeface.BOLD)
+                  title.setTextColor(TEXT)
                   title.gravity = Gravity.CENTER
-                  root.addView(title)
+                  header.addView(title)
 
-                  val info = TextView(this)
-                  info.text = "بيترجم صوت أي فيديو عم يشتغل على جوالك بشكل مباشر، والترجمة بتطلع فوق الشاشة.\nالصوت بينسجّل من الجوال مباشرة (مش من المايك).\nبعض التطبيقات بتمنع تسجيل صوتها (مثل تطبيقات بث محمية) — مع هدول ما رح يطلع شي.\nكل شي بيشتغل على الجهاز بدون إنترنت، بس أول مرة لكل لغة بتحتاج نت لتحميل حزمتها.\nبأندرويد 14 وأحدث: بنافذة إذن التسجيل اختر «مشاركة الشاشة كاملة» مش تطبيق واحد، وإلا ما بينسجّل صوت باقي التطبيقات."
-                  info.textSize = 14f
-                  info.setTextColor(Color.DKGRAY)
-                  info.textDirection = View.TEXT_DIRECTION_RTL
-                  info.setPadding(0, 16, 0, 8)
-                  root.addView(info)
+                  val subtitle = TextView(this)
+                  subtitle.text = "ترجمة مباشرة لأي فيديو على جوالك 💬"
+                  subtitle.textSize = 14f
+                  subtitle.setTextColor(ACCENT)
+                  subtitle.gravity = Gravity.CENTER
+                  header.addView(subtitle)
+                  root.addView(header)
 
-                  root.addView(label("🎧 لغة الفيديو (المصدر):"))
-                  root.addView(makeSpinner(srcNames, srcCodes, "src", ""))
+                  val settingsCard = card()
+                  settingsCard.addView(sectionTitle("⚙️ الإعدادات"))
+                  settingsCard.addView(fieldLabel("🎧 لغة الفيديو (المصدر)"))
+                  settingsCard.addView(makeSpinner(srcNames, srcCodes, "src", ""))
+                  settingsCard.addView(fieldLabel("🌐 الترجمة إلى"))
+                  settingsCard.addView(makeSpinner(tgtNames, tgtCodes, "tgt", "ar"))
 
-                  root.addView(label("🌐 الترجمة إلى:"))
-                  root.addView(makeSpinner(tgtNames, tgtCodes, "tgt", "ar"))
-
-                  root.addView(label("🔠 حجم خط الترجمة:"))
+                  settingsCard.addView(fieldLabel("🔠 حجم خط الترجمة"))
                   val sizeLabel = TextView(this)
                   sizeLabel.gravity = Gravity.CENTER
+                  sizeLabel.setTextColor(ACCENT)
+                  sizeLabel.textSize = 15f
+                  sizeLabel.setTypeface(null, Typeface.BOLD)
                   val seek = SeekBar(this)
                   seek.max = 18
                   val savedSize = prefs.getInt("textSize", 22)
@@ -422,40 +508,154 @@ jobs:
                       override fun onStartTrackingTouch(sb: SeekBar?) { }
                       override fun onStopTrackingTouch(sb: SeekBar?) { }
                   })
-                  root.addView(seek)
-                  root.addView(sizeLabel)
+                  settingsCard.addView(seek)
+                  settingsCard.addView(sizeLabel)
 
                   val accurate = CheckBox(this)
-                  accurate.text = "نموذج أدق (أبطأ شوي)"
+                  accurate.text = "🎯 نموذج أدق (أبطأ شوي)"
+                  accurate.textSize = 14f
+                  accurate.setTextColor(TEXT)
                   accurate.textDirection = View.TEXT_DIRECTION_RTL
                   accurate.isChecked = prefs.getBoolean("accurate", false)
                   accurate.setOnCheckedChangeListener { _, checked ->
                       prefs.edit().putBoolean("accurate", checked).apply()
                   }
-                  root.addView(accurate)
+                  settingsCard.addView(accurate)
 
+                  val onlyTr = CheckBox(this)
+                  onlyTr.text = "🙈 عرض الترجمة فقط (إخفاء النص الأصلي)"
+                  onlyTr.textSize = 14f
+                  onlyTr.setTextColor(TEXT)
+                  onlyTr.textDirection = View.TEXT_DIRECTION_RTL
+                  onlyTr.isChecked = prefs.getBoolean("onlyTranslation", true)
+                  onlyTr.setOnCheckedChangeListener { _, checked ->
+                      prefs.edit().putBoolean("onlyTranslation", checked).apply()
+                  }
+                  settingsCard.addView(onlyTr)
+                  root.addView(settingsCard)
+
+                  val controlCard = card()
+                  controlCard.addView(sectionTitle("🎮 التحكم"))
                   val start = Button(this)
                   start.text = "▶️ ابدأ الترجمة"
-                  start.setTextColor(Color.WHITE)
-                  start.setBackgroundColor(Color.rgb(46, 125, 50))
+                  styleButton(start, GREEN)
                   start.setOnClickListener { begin() }
-                  root.addView(start)
+                  controlCard.addView(start)
 
                   val stop = Button(this)
                   stop.text = "⏹ إيقاف"
-                  stop.setTextColor(Color.WHITE)
-                  stop.setBackgroundColor(Color.rgb(198, 40, 40))
+                  styleButton(stop, RED)
                   stop.setOnClickListener {
                       stopService(Intent(this, CaptureService::class.java))
                   }
-                  root.addView(stop)
+                  controlCard.addView(stop)
 
                   val share = Button(this)
                   share.text = "📤 مشاركة سجل الترجمة"
+                  styleButton(share, ACCENT)
                   share.setOnClickListener { shareHistory() }
-                  root.addView(share)
+                  controlCard.addView(share)
+                  root.addView(controlCard)
+
+                  val packsCard = card()
+                  addPackManager(packsCard)
+                  root.addView(packsCard)
+
+                  val infoCard = card()
+                  infoCard.addView(sectionTitle("ℹ️ ملاحظات"))
+                  val info = TextView(this)
+                  info.text = "🔊 الصوت بينسجّل من الجوال مباشرة (مش من المايك).\n🚫 بعض التطبيقات بتمنع تسجيل صوتها (مثل نتفليكس/شاهد) — مع هدول ما رح يطلع شي.\n📱 بأندرويد 14 وأحدث: بنافذة إذن التسجيل اختر «مشاركة الشاشة كاملة» مش تطبيق واحد.\n🛜 كل لغة بدها حزمة (~30MB) أول مرة، بعدها بدون نت."
+                  info.textSize = 13f
+                  info.setTextColor(MUTED)
+                  info.textDirection = View.TEXT_DIRECTION_RTL
+                  info.setLineSpacing(6f, 1.15f)
+                  infoCard.addView(info)
+                  root.addView(infoCard)
 
                   setContentView(scroll)
+              }
+
+              private fun addPackManager(root: LinearLayout) {
+                  root.addView(sectionTitle("📦 حزم الترجمة"))
+                  val hint = TextView(this)
+                  hint.text = "حمّل اللغات اللي بتستخدمها مسبقًا حتى تشتغل الترجمة فورًا وبدون نت."
+                  hint.textSize = 12f
+                  hint.setTextColor(MUTED)
+                  hint.textDirection = View.TEXT_DIRECTION_RTL
+                  hint.setPadding(0, 0, 0, 10)
+                  root.addView(hint)
+                  for (i in tgtCodes.indices) {
+                      val code = tgtCodes[i]
+                      packNames[code] = tgtNames[i]
+                      val row = LinearLayout(this)
+                      row.orientation = LinearLayout.HORIZONTAL
+                      row.gravity = Gravity.CENTER_VERTICAL
+                      row.background = rounded(CARD_SOFT, 12f)
+                      row.setPadding(20, 6, 20, 6)
+                      val rp = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+                      rp.setMargins(0, 5, 0, 5)
+                      row.layoutParams = rp
+                      val st = TextView(this)
+                      st.text = tgtNames[i] + ": …"
+                      st.textSize = 14f
+                      st.setTextColor(TEXT)
+                      st.textDirection = View.TEXT_DIRECTION_RTL
+                      st.layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                      val btn = Button(this)
+                      btn.text = "⬇️"
+                      btn.textSize = 14f
+                      btn.background = rounded(ACCENT, 12f)
+                      btn.setTextColor(Color.WHITE)
+                      btn.setOnClickListener { downloadPack(code) }
+                      row.addView(st)
+                      row.addView(btn)
+                      root.addView(row)
+                      packStatuses[code] = st
+                  }
+              }
+
+              private fun refreshPacks() {
+                  if (packStatuses.isEmpty()) return
+                  RemoteModelManager.getInstance()
+                      .getDownloadedModels(TranslateRemoteModel::class.java)
+                      .addOnSuccessListener { models ->
+                          val langs = HashSet<String>()
+                          for (m in models) {
+                              langs.add(m.language)
+                          }
+                          for ((code, st) in packStatuses) {
+                              if (packState[code] == "downloading") continue
+                              st.text = packNames[code] + ": " + (if (langs.contains(code)) "✅ محمّلة" else "⬜ غير محمّلة")
+                          }
+                      }
+                      .addOnFailureListener {
+                          for ((code, st) in packStatuses) {
+                              if (packState[code] == "downloading") continue
+                              st.text = packNames[code] + ": ⚠️ ما قدرت فحص الحالة"
+                          }
+                      }
+              }
+
+              private fun downloadPack(code: String) {
+                  packState[code] = "downloading"
+                  packStatuses[code]?.text = packNames[code] + ": ⏳ عم حمّل… (خلي النت شغال)"
+                  val model = TranslateRemoteModel.Builder(code).build()
+                  RemoteModelManager.getInstance()
+                      .download(model, DownloadConditions.Builder().build())
+                      .addOnSuccessListener {
+                          packState[code] = "done"
+                          packStatuses[code]?.text = packNames[code] + ": ✅ محمّلة"
+                          Toast.makeText(this, "انحمّلت حزمة " + packNames[code], Toast.LENGTH_SHORT).show()
+                      }
+                      .addOnFailureListener { e ->
+                          packState.remove(code)
+                          packStatuses[code]?.text = packNames[code] + ": ❌ " + (e.message ?: "فشل التحميل")
+                      }
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  refreshPacks()
               }
 
               private fun shareHistory() {
@@ -520,6 +720,7 @@ jobs:
                   }
               }
           }
+
           EOF
 
           cat > app/src/main/java/com/example/livecaption/CaptureService.kt <<'EOF'
@@ -561,8 +762,12 @@ jobs:
           import java.text.SimpleDateFormat
           import java.util.Date
           import java.util.Locale
+          import java.net.HttpURLConnection
+          import java.net.URL
+          import java.net.URLEncoder
           import java.util.concurrent.LinkedBlockingQueue
           import java.util.concurrent.TimeUnit
+          import org.json.JSONArray
           import kotlin.math.sqrt
 
           class CaptureService : Service() {
@@ -581,6 +786,7 @@ jobs:
                   private const val FLUSH_SILENT_FRAMES = 6
                   private const val STATUS_LEVEL_MS = 300L
                   private const val SILENCE_HINT_MS = 8000L
+                  private const val GEMINI_MODEL = "gemini-flash-latest"
                   private const val DOWNLOAD_TIMEOUT_SEC = 60L
                   private const val TRANSLATE_TIMEOUT_SEC = 15L
                   private const val WARMUP_TIMEOUT_SEC = 45L
@@ -610,6 +816,8 @@ jobs:
               private val audioQueue = LinkedBlockingQueue<FloatArray>(2)
               private val textQueue = LinkedBlockingQueue<Pending>(8)
               private val translators = HashMap<String, Translator>()
+              private val mlkitFails = HashMap<String, Int>()
+              @Volatile private var lastEngine = ""
               @Volatile private var lastCaption = ""
 
               @Volatile private var engineState = "جاري التحضير…"
@@ -772,20 +980,32 @@ jobs:
                   ui.post {
                       applySizes()
                       arabicView?.text = ar
-                      origView?.text = orig
-                      origView?.visibility = if (orig.isEmpty()) View.GONE else View.VISIBLE
+                      if (onlyTranslation()) {
+                          origView?.visibility = View.GONE
+                      } else {
+                          origView?.text = orig
+                          origView?.visibility = if (orig.isEmpty()) View.GONE else View.VISIBLE
+                      }
                   }
               }
 
               private fun showPending(lang: String, orig: String) {
                   ui.post {
                       applySizes()
-                      origView?.textDirection = if (lang == "ar" || lang == "fa") View.TEXT_DIRECTION_RTL else View.TEXT_DIRECTION_LTR
-                      origView?.text = "🗣 " + lang + ": " + orig
-                      origView?.visibility = View.VISIBLE
-                      if (lastCaption.isEmpty()) {
-                          arabicView?.textDirection = View.TEXT_DIRECTION_LTR
-                          arabicView?.text = "⏳ " + orig
+                      if (onlyTranslation()) {
+                          origView?.visibility = View.GONE
+                          if (lastCaption.isEmpty()) {
+                              arabicView?.textDirection = View.TEXT_DIRECTION_RTL
+                              arabicView?.text = "⏳ عم ترجم…"
+                          }
+                      } else {
+                          origView?.textDirection = if (lang == "ar" || lang == "fa") View.TEXT_DIRECTION_RTL else View.TEXT_DIRECTION_LTR
+                          origView?.text = "🗣 " + lang + ": " + orig
+                          origView?.visibility = View.VISIBLE
+                          if (lastCaption.isEmpty()) {
+                              arabicView?.textDirection = View.TEXT_DIRECTION_LTR
+                              arabicView?.text = "⏳ " + orig
+                          }
                       }
                   }
               }
@@ -793,10 +1013,17 @@ jobs:
               private fun showUntranslated(p: Pending, err: String?) {
                   ui.post {
                       applySizes()
-                      arabicView?.textDirection = if (p.lang == "ar" || p.lang == "fa") View.TEXT_DIRECTION_RTL else View.TEXT_DIRECTION_LTR
-                      arabicView?.text = p.text
-                      origView?.text = "⚠️ ما انترجمت: " + (err ?: ("لغة غير مدعومة: " + p.lang))
-                      origView?.visibility = View.VISIBLE
+                      if (onlyTranslation()) {
+                          if (lastCaption.isNotEmpty()) {
+                              arabicView?.text = lastCaption
+                          }
+                          origView?.visibility = View.GONE
+                      } else {
+                          arabicView?.textDirection = if (p.lang == "ar" || p.lang == "fa") View.TEXT_DIRECTION_RTL else View.TEXT_DIRECTION_LTR
+                          arabicView?.text = p.text
+                          origView?.text = "⚠️ ما انترجمت: " + (err ?: ("لغة غير مدعومة: " + p.lang))
+                          origView?.visibility = View.VISIBLE
+                      }
                   }
               }
 
@@ -861,6 +1088,114 @@ jobs:
                   return Tasks.await(tr.translate(text), TRANSLATE_TIMEOUT_SEC, TimeUnit.SECONDS)
               }
 
+              private fun translateOnline(lang: String, text: String): String? {
+                  val q = URLEncoder.encode(text, "UTF-8")
+                  val url = URL("https://translate.googleapis.com/translate_a/single?client=gtx&sl=" + lang + "&tl=" + tgtLang + "&dt=t&q=" + q)
+                  val conn = url.openConnection() as HttpURLConnection
+                  try {
+                      conn.connectTimeout = 8000
+                      conn.readTimeout = 8000
+                      conn.requestMethod = "GET"
+                      conn.setRequestProperty("User-Agent", "Mozilla/5.0")
+                      val body = conn.inputStream.bufferedReader().readText()
+                      val arr = JSONArray(body)
+                      val parts = arr.getJSONArray(0)
+                      val sb = StringBuilder()
+                      for (i in 0 until parts.length()) {
+                          val seg = parts.optJSONArray(i)
+                          if (seg != null && !seg.isNull(0)) {
+                              sb.append(seg.getString(0))
+                          }
+                      }
+                      val r = sb.toString().trim()
+                      return if (r.isEmpty()) null else r
+                  } finally {
+                      conn.disconnect()
+                  }
+              }
+
+              private fun translateGemini(lang: String, text: String): String? {
+                  if (BuildConfig.GEMINI_API_KEY.isEmpty()) return null
+                  val prompt = "Translate the following text from language code " + lang + " to language code " + tgtLang + ". Output only the translation, no quotes, no explanations, no notes.\n\n" + text
+                  val part = org.json.JSONObject().put("text", prompt)
+                  val content = org.json.JSONObject().put("parts", JSONArray().put(part))
+                  val body = org.json.JSONObject()
+                  body.put("contents", JSONArray().put(content))
+                  body.put("generationConfig", org.json.JSONObject().put("temperature", 0.0).put("maxOutputTokens", 300))
+                  val url = URL("https://generativelanguage.googleapis.com/v1beta/models/" + GEMINI_MODEL + ":generateContent?key=" + BuildConfig.GEMINI_API_KEY)
+                  val conn = url.openConnection() as HttpURLConnection
+                  try {
+                      conn.requestMethod = "POST"
+                      conn.connectTimeout = 8000
+                      conn.readTimeout = 12000
+                      conn.setRequestProperty("Content-Type", "application/json")
+                      conn.doOutput = true
+                      conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+                      val rc = conn.responseCode
+                      if (rc == 429) {
+                          throw Exception("429")
+                      }
+                      if (rc != 200) {
+                          throw Exception("HTTP " + rc)
+                      }
+                      val resp = conn.inputStream.bufferedReader().readText()
+                      val obj = org.json.JSONObject(resp)
+                      val partsArr = obj.getJSONArray("candidates").getJSONObject(0).getJSONObject("content").getJSONArray("parts")
+                      val sb = StringBuilder()
+                      for (i in 0 until partsArr.length()) {
+                          sb.append(partsArr.getJSONObject(i).optString("text"))
+                      }
+                      val r = sb.toString().trim()
+                      return if (r.isEmpty()) null else r
+                  } finally {
+                      conn.disconnect()
+                  }
+              }
+
+              private fun translateSmart(lang: String, text: String): String? {
+                  val fails = mlkitFails[lang] ?: 0
+                  if (fails < 2 && translatorFor(lang) != null) {
+                      try {
+                          val r = translate(lang, text)
+                          mlkitFails.remove(lang)
+                          lastEngine = "على الجهاز 📴"
+                          return r
+                      } catch (e: Exception) {
+                          mlkitFails[lang] = fails + 1
+                          engineState = "⚠️ ترجمة الجهاز فشلت، بجرب Gemini…"
+                          showStatus(engineState)
+                      }
+                  }
+                  if (BuildConfig.GEMINI_API_KEY.isNotEmpty()) {
+                      try {
+                          engineState = "✨ Gemini عم يترجم…"
+                          showStatus(engineState)
+                          val r = translateGemini(lang, text)
+                          if (r != null) {
+                              lastEngine = "Gemini ✨"
+                              return r
+                          }
+                      } catch (e: Exception) {
+                          val msg = e.message ?: "؟"
+                          engineState = if (msg.contains("429")) {
+                              "⚠️ Gemini: ضغط على الحصة المجانية (429)، بكمل بالاحتياطي…"
+                          } else {
+                              "⚠️ Gemini: " + msg + "، بكمل بالاحتياطي…"
+                          }
+                          showStatus(engineState)
+                      }
+                  }
+                  engineState = "🌐 عم ترجم بالمترجم الاحتياطي…"
+                  showStatus(engineState)
+                  val r = translateOnline(lang, text)
+                  if (r != null) {
+                      lastEngine = "احتياطي 🌐"
+                  }
+                  return r
+              }
+
+              private fun onlyTranslation(): Boolean = prefs.getBoolean("onlyTranslation", true)
+
               private fun startTranslate() {
                   translateThread = Thread {
                       try {
@@ -891,24 +1226,19 @@ jobs:
                           var out: String? = null
                           var err: String? = null
                           try {
-                              out = translate(p.lang, p.text)
+                              out = translateSmart(p.lang, p.text)
                           } catch (e: Exception) {
                               out = null
                               err = e.message
                           }
-                          if (out == null) {
-                              try {
-                                  out = translate(p.lang, p.text)
-                              } catch (e: Exception) {
-                                  out = null
-                                  err = e.message
-                              }
+                          if (out == null && err == null) {
+                              err = "ما وصلت نتيجة ترجمة"
                           }
                           val tSec = (System.nanoTime() - t0) / 1000000000.0
                           if (out != null) {
                               lastCaption = out
                               logCaption(out)
-                              engineState = "تمت الترجمة ✅"
+                              engineState = "✅ " + lastEngine + " | ⏱ " + fmt(tSec) + "s"
                               showFinal(out, p.text + "   ⏱ " + fmt(p.whisperSec) + "s + " + fmt(tSec) + "s")
                               showStatus(engineState)
                           } else {
@@ -983,6 +1313,7 @@ jobs:
 
                           if (lang == tgtLang) {
                               lastCaption = text
+                              lastEngine = "نفس اللغة"
                               logCaption(text)
                               showFinal(text, "⏱ " + fmt(wSec) + "s")
                               continue
@@ -1159,6 +1490,8 @@ jobs:
           EOF
 
       - name: Build debug APK
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: gradle assembleDebug --no-daemon
 
       - name: Save APK as artifact
