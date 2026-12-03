@@ -8,6 +8,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -32,19 +36,37 @@ jobs:
       - name: Accept Android licenses
         run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
 
+      - name: Cache whisper.cpp source
+        id: cache-whisper-src
+        uses: actions/cache@v4
+        with:
+          path: app/src/main/cpp/whisper.cpp
+          key: whisper-src-v1.8.2
+
       - name: Fetch whisper.cpp source
+        if: steps.cache-whisper-src.outputs.cache-hit != 'true'
         run: |
           mkdir -p app/src/main/cpp app/src/main/assets
-          git clone --depth 1 --branch v1.7.4 https://github.com/ggml-org/whisper.cpp.git app/src/main/cpp/whisper.cpp
+          git clone --depth 1 --branch v1.8.2 https://github.com/ggml-org/whisper.cpp.git app/src/main/cpp/whisper.cpp
 
-      - name: Download Whisper model
+      - name: Cache Whisper models
+        id: cache-models
+        uses: actions/cache@v4
+        with:
+          path: app/src/main/assets
+          key: whisper-models-tiny-base-q5_1-v1
+
+      - name: Download Whisper models
+        if: steps.cache-models.outputs.cache-hit != 'true'
         run: |
+          mkdir -p app/src/main/assets
           curl -L --fail --retry 3 -o app/src/main/assets/ggml-tiny-q5_1.bin https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny-q5_1.bin
           curl -L --fail --retry 3 -o app/src/main/assets/ggml-base-q5_1.bin https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base-q5_1.bin
           ls -l app/src/main/assets
 
       - name: Generate project files
         run: |
+          mkdir -p app/src/main/cpp app/src/main/assets
           mkdir -p app/src/main/java/com/example/livecaption
 
           cat > gradle.properties <<'EOF'
@@ -91,8 +113,8 @@ jobs:
                   applicationId = "com.example.livecaption"
                   minSdk = 29
                   targetSdk = 34
-                  versionCode = 5
-                  versionName = "0.5"
+                  versionCode = 6
+                  versionName = "0.6"
 
                   ndk {
                       abiFilters.add("arm64-v8a")
@@ -184,14 +206,23 @@ jobs:
           }
 
           extern "C" JNIEXPORT jbyteArray JNICALL
-          Java_com_example_livecaption_Whisper_transcribe(JNIEnv * env, jobject, jfloatArray samples) {
+          Java_com_example_livecaption_Whisper_transcribe(JNIEnv * env, jobject, jfloatArray samples, jstring jlang) {
               std::string result;
+              const char * lg = env->GetStringUTFChars(jlang, nullptr);
+              std::string forced(lg != nullptr ? lg : "");
+              env->ReleaseStringUTFChars(jlang, lg);
               if (g_ctx != nullptr) {
                   jsize n = env->GetArrayLength(samples);
                   jfloat * data = env->GetFloatArrayElements(samples, nullptr);
 
                   whisper_full_params wp = whisper_full_default_params(WHISPER_SAMPLING_GREEDY);
-                  wp.language = "auto";
+                  if (forced.empty()) {
+                      wp.language = "auto";
+                      wp.detect_language = true;
+                  } else {
+                      wp.language = forced.c_str();
+                      wp.detect_language = false;
+                  }
                   wp.n_threads = 4;
                   wp.translate = false;
                   wp.no_context = true;
@@ -201,6 +232,7 @@ jobs:
                   wp.print_timestamps = false;
                   wp.print_special = false;
                   wp.suppress_blank = true;
+                  wp.suppress_nst = true;
                   wp.no_speech_thold = 0.6f;
                   wp.no_timestamps = true;
                   wp.temperature_inc = 0.0f;
@@ -212,7 +244,9 @@ jobs:
                   env->ReleaseFloatArrayElements(samples, data, JNI_ABORT);
 
                   if (rc == 0) {
-                      const char * lang = whisper_lang_str(whisper_full_lang_id(g_ctx));
+                      const char * lang = forced.empty()
+                          ? whisper_lang_str(whisper_full_lang_id(g_ctx))
+                          : forced.c_str();
                       result += (lang != nullptr) ? lang : "";
                       result += "|";
                       int segs = whisper_full_n_segments(g_ctx);
@@ -269,7 +303,7 @@ jobs:
 
               external fun loadModel(path: String): Boolean
 
-              external fun transcribe(samples: FloatArray): ByteArray
+              external fun transcribe(samples: FloatArray, lang: String): ByteArray
           }
           EOF
 
@@ -280,7 +314,10 @@ jobs:
           import android.app.Activity
           import android.content.Context
           import android.content.Intent
+          import android.content.SharedPreferences
           import android.content.pm.PackageManager
+          import android.graphics.Color
+          import android.graphics.Typeface
           import android.media.projection.MediaProjectionManager
           import android.net.Uri
           import android.os.Build
@@ -288,64 +325,151 @@ jobs:
           import android.provider.Settings
           import android.view.Gravity
           import android.view.View
+          import android.widget.ArrayAdapter
           import android.widget.Button
           import android.widget.CheckBox
           import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.SeekBar
+          import android.widget.Spinner
           import android.widget.TextView
           import android.widget.Toast
+          import java.io.File
 
           class MainActivity : Activity() {
 
               private val reqProjection = 100
               private val reqPermissions = 101
 
+              private val srcNames = arrayOf("اكتشاف تلقائي", "الإنجليزية", "الألمانية", "التركية", "الفرنسية", "الإسبانية", "الإيطالية", "الروسية", "العربية", "الهولندية", "البولندية", "البرتغالية", "الأوكرانية", "الفارسية", "الهندية", "اليابانية", "الكورية", "الصينية")
+              private val srcCodes = arrayOf("", "en", "de", "tr", "fr", "es", "it", "ru", "ar", "nl", "pl", "pt", "uk", "fa", "hi", "ja", "ko", "zh")
+              private val tgtNames = arrayOf("العربية", "الإنجليزية", "الألمانية", "التركية", "الفرنسية", "الإسبانية", "الإيطالية", "الروسية", "الهولندية", "البولندية", "البرتغالية", "الأوكرانية", "الفارسية", "الهندية", "اليابانية", "الكورية", "الصينية")
+              private val tgtCodes = arrayOf("ar", "en", "de", "tr", "fr", "es", "it", "ru", "nl", "pl", "pt", "uk", "fa", "hi", "ja", "ko", "zh")
+
+              private lateinit var prefs: SharedPreferences
+
+              private fun label(text: String): TextView {
+                  val t = TextView(this)
+                  t.text = text
+                  t.textSize = 15f
+                  t.setTypeface(null, Typeface.BOLD)
+                  t.textDirection = View.TEXT_DIRECTION_RTL
+                  t.setPadding(0, 28, 0, 8)
+                  return t
+              }
+
+              private fun makeSpinner(names: Array<String>, codes: Array<String>, prefKey: String, defaultCode: String): Spinner {
+                  val s = Spinner(this)
+                  val ad = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, names)
+                  s.adapter = ad
+                  val current = prefs.getString(prefKey, defaultCode) ?: defaultCode
+                  val idx = codes.indexOf(current)
+                  s.setSelection(if (idx >= 0) idx else 0)
+                  s.onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
+                      override fun onItemSelected(parent: android.widget.AdapterView<*>?, view: View?, position: Int, id: Long) {
+                          prefs.edit().putString(prefKey, codes[position]).apply()
+                      }
+                      override fun onNothingSelected(parent: android.widget.AdapterView<*>?) { }
+                  }
+                  return s
+              }
+
               override fun onCreate(savedInstanceState: Bundle?) {
                   super.onCreate(savedInstanceState)
+                  prefs = getSharedPreferences("prefs", Context.MODE_PRIVATE)
 
+                  val scroll = ScrollView(this)
                   val root = LinearLayout(this)
                   root.orientation = LinearLayout.VERTICAL
-                  root.gravity = Gravity.CENTER
                   root.setPadding(48, 48, 48, 48)
+                  scroll.addView(root)
+
+                  val title = TextView(this)
+                  title.text = "🎬 Live Caption"
+                  title.textSize = 26f
+                  title.setTypeface(null, Typeface.BOLD)
+                  title.gravity = Gravity.CENTER
+                  root.addView(title)
 
                   val info = TextView(this)
-                  info.text = "اضغط ابدأ، ثم شغّل أي فيديو.\nرح تظهر الترجمة العربية فوق الشاشة.\n\nأول مرة: تحميل النموذج بياخد ثواني، وكل لغة جديدة بتحتاج إنترنت مرة وحدة لتحميل حزمة الترجمة."
-                  info.textSize = 18f
-                  info.gravity = Gravity.CENTER
+                  info.text = "بيترجم صوت أي فيديو عم يشتغل على جوالك بشكل مباشر، والترجمة بتطلع فوق الشاشة.\nالصوت بينسجّل من الجوال مباشرة (مش من المايك).\nبعض التطبيقات بتمنع تسجيل صوتها (مثل تطبيقات بث محمية) — مع هدول ما رح يطلع شي.\nكل شي بيشتغل على الجهاز بدون إنترنت، بس أول مرة لكل لغة بتحتاج نت لتحميل حزمتها."
+                  info.textSize = 14f
+                  info.setTextColor(Color.DKGRAY)
                   info.textDirection = View.TEXT_DIRECTION_RTL
+                  info.setPadding(0, 16, 0, 8)
+                  root.addView(info)
 
-                  val start = Button(this)
-                  start.text = "ابدأ"
-                  start.setOnClickListener { begin() }
+                  root.addView(label("🎧 لغة الفيديو (المصدر):"))
+                  root.addView(makeSpinner(srcNames, srcCodes, "src", ""))
 
-                  val stop = Button(this)
-                  stop.text = "إيقاف"
-                  stop.setOnClickListener {
-                      stopService(Intent(this, CaptureService::class.java))
-                  }
+                  root.addView(label("🌐 الترجمة إلى:"))
+                  root.addView(makeSpinner(tgtNames, tgtCodes, "tgt", "ar"))
+
+                  root.addView(label("🔠 حجم خط الترجمة:"))
+                  val sizeLabel = TextView(this)
+                  sizeLabel.gravity = Gravity.CENTER
+                  val seek = SeekBar(this)
+                  seek.max = 18
+                  val savedSize = prefs.getInt("textSize", 22)
+                  seek.progress = savedSize - 16
+                  sizeLabel.text = savedSize.toString()
+                  seek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                      override fun onProgressChanged(sb: SeekBar?, progress: Int, fromUser: Boolean) {
+                          val v = progress + 16
+                          prefs.edit().putInt("textSize", v).apply()
+                          sizeLabel.text = v.toString()
+                      }
+                      override fun onStartTrackingTouch(sb: SeekBar?) { }
+                      override fun onStopTrackingTouch(sb: SeekBar?) { }
+                  })
+                  root.addView(seek)
+                  root.addView(sizeLabel)
 
                   val accurate = CheckBox(this)
-                  accurate.text = "نموذج أدق (أبطأ)"
+                  accurate.text = "نموذج أدق (أبطأ شوي)"
                   accurate.textDirection = View.TEXT_DIRECTION_RTL
-                  val prefs = getSharedPreferences("prefs", Context.MODE_PRIVATE)
                   accurate.isChecked = prefs.getBoolean("accurate", false)
                   accurate.setOnCheckedChangeListener { _, checked ->
                       prefs.edit().putBoolean("accurate", checked).apply()
                   }
-
-                  val shortMode = CheckBox(this)
-                  shortMode.text = "تقطيع قصير: ترجمة أسرع بجمل أقصر"
-                  shortMode.textDirection = View.TEXT_DIRECTION_RTL
-                  shortMode.isChecked = prefs.getBoolean("short", true)
-                  shortMode.setOnCheckedChangeListener { _, checked ->
-                      prefs.edit().putBoolean("short", checked).apply()
-                  }
-
-                  root.addView(info)
                   root.addView(accurate)
-                  root.addView(shortMode)
+
+                  val start = Button(this)
+                  start.text = "▶️ ابدأ الترجمة"
+                  start.setTextColor(Color.WHITE)
+                  start.setBackgroundColor(Color.rgb(46, 125, 50))
+                  start.setOnClickListener { begin() }
                   root.addView(start)
+
+                  val stop = Button(this)
+                  stop.text = "⏹ إيقاف"
+                  stop.setTextColor(Color.WHITE)
+                  stop.setBackgroundColor(Color.rgb(198, 40, 40))
+                  stop.setOnClickListener {
+                      stopService(Intent(this, CaptureService::class.java))
+                  }
                   root.addView(stop)
-                  setContentView(root)
+
+                  val share = Button(this)
+                  share.text = "📤 مشاركة سجل الترجمة"
+                  share.setOnClickListener { shareHistory() }
+                  root.addView(share)
+
+                  setContentView(scroll)
+              }
+
+              private fun shareHistory() {
+                  val f = File(filesDir, "captions_history.txt")
+                  if (!f.exists() || f.length() == 0L) {
+                      Toast.makeText(this, "ما في سجل بعد، شغّل الترجمة أول", Toast.LENGTH_LONG).show()
+                      return
+                  }
+                  var text = f.readText()
+                  if (text.length > 100000) text = text.takeLast(100000)
+                  val i = Intent(Intent.ACTION_SEND)
+                  i.type = "text/plain"
+                  i.putExtra(Intent.EXTRA_TEXT, text)
+                  startActivity(Intent.createChooser(i, "سجل الترجمة"))
               }
 
               private fun begin() {
@@ -375,7 +499,7 @@ jobs:
                       if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
                           askProjection()
                       } else {
-                          Toast.makeText(this, "لازم تسمح بإذن الميكروفون", Toast.LENGTH_LONG).show()
+                          Toast.makeText(this, "لازم تسمح بإذن الصوت", Toast.LENGTH_LONG).show()
                       }
                   }
               }
@@ -392,7 +516,7 @@ jobs:
                       i.putExtra("code", resultCode)
                       i.putExtra("data", data)
                       startForegroundService(i)
-                      Toast.makeText(this, "شغّل فيديو هلق", Toast.LENGTH_LONG).show()
+                      Toast.makeText(this, "شغّل فيديو هلق 🎬", Toast.LENGTH_LONG).show()
                   }
               }
           }
@@ -408,6 +532,7 @@ jobs:
           import android.app.Service
           import android.content.Context
           import android.content.Intent
+          import android.content.SharedPreferences
           import android.content.pm.ServiceInfo
           import android.graphics.Color
           import android.graphics.PixelFormat
@@ -433,6 +558,9 @@ jobs:
           import com.google.mlkit.nl.translate.Translator
           import com.google.mlkit.nl.translate.TranslatorOptions
           import java.io.File
+          import java.text.SimpleDateFormat
+          import java.util.Date
+          import java.util.Locale
           import java.util.concurrent.LinkedBlockingQueue
           import kotlin.math.sqrt
 
@@ -440,27 +568,42 @@ jobs:
 
               companion object {
                   const val ACTION_STOP = "com.example.livecaption.STOP"
+                  const val ACTION_PAUSE = "com.example.livecaption.PAUSE"
                   private const val CHANNEL_ID = "capture"
                   private const val SAMPLE_RATE = 16000
                   private const val MODEL_TINY = "ggml-tiny-q5_1.bin"
                   private const val MODEL_BASE = "ggml-base-q5_1.bin"
                   private const val SPEECH_RMS = 300.0
+                  private const val FRAME_MS = 50
+                  private const val MAX_CHUNK_MS = 2500
+                  private const val MIN_CHUNK_MS = 400
+                  private const val FLUSH_SILENT_FRAMES = 6
               }
+
+              data class Pending(val lang: String, val text: String, val whisperSec: Double)
+
+              private lateinit var prefs: SharedPreferences
+              private var srcLang = ""
+              private var tgtLang = "ar"
 
               private var projection: MediaProjection? = null
               private var projectionCallback: MediaProjection.Callback? = null
               private var recorder: AudioRecord? = null
               private var audioThread: Thread? = null
-              private var inferThread: Thread? = null
+              private var whisperThread: Thread? = null
+              private var translateThread: Thread? = null
               @Volatile private var running = false
+              @Volatile private var paused = false
 
               private var overlay: LinearLayout? = null
               private var arabicView: TextView? = null
               private var origView: TextView? = null
               private val ui = Handler(Looper.getMainLooper())
 
-              private val queue = LinkedBlockingQueue<FloatArray>(1)
+              private val audioQueue = LinkedBlockingQueue<FloatArray>(2)
+              private val textQueue = LinkedBlockingQueue<Pending>(8)
               private val translators = HashMap<String, Translator>()
+              @Volatile private var lastCaption = ""
 
               override fun onBind(intent: Intent?): IBinder? = null
 
@@ -469,7 +612,15 @@ jobs:
                       stopSelf()
                       return START_NOT_STICKY
                   }
+                  if (intent?.action == ACTION_PAUSE) {
+                      togglePause()
+                      return START_NOT_STICKY
+                  }
                   if (running || projection != null) return START_NOT_STICKY
+
+                  prefs = getSharedPreferences("prefs", Context.MODE_PRIVATE)
+                  srcLang = prefs.getString("src", "") ?: ""
+                  tgtLang = prefs.getString("tgt", "ar") ?: "ar"
 
                   startAsForeground()
 
@@ -497,9 +648,23 @@ jobs:
 
                   showOverlay()
                   running = true
-                  startInference()
+                  startTranslate()
+                  startWhisper()
                   startCapture()
                   return START_NOT_STICKY
+              }
+
+              private fun togglePause() {
+                  if (!running) return
+                  paused = !paused
+                  if (paused) {
+                      try { recorder?.stop() } catch (e: Exception) { }
+                      showFinal("⏸ متوقف مؤقتًا", "")
+                  } else {
+                      try { recorder?.startRecording() } catch (e: Exception) { }
+                      showFinal(if (lastCaption.isEmpty()) "▶️ الترجمة شغّالة" else lastCaption, "")
+                  }
+                  startAsForeground()
               }
 
               private fun startAsForeground() {
@@ -512,11 +677,23 @@ jobs:
                       Intent(this, CaptureService::class.java).setAction(ACTION_STOP),
                       PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
                   )
+                  val pauseIntent = PendingIntent.getService(
+                      this, 1,
+                      Intent(this, CaptureService::class.java).setAction(ACTION_PAUSE),
+                      PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+                  )
                   val notification = Notification.Builder(this, CHANNEL_ID)
                       .setContentTitle("Live Caption")
-                      .setContentText("الترجمة شغّالة")
+                      .setContentText(if (paused) "متوقف مؤقتًا" else "الترجمة شغّالة")
                       .setSmallIcon(android.R.drawable.ic_btn_speak_now)
-                      .addAction(Notification.Action.Builder(android.R.drawable.ic_media_pause, "إيقاف", stopIntent).build())
+                      .addAction(Notification.Action.Builder(
+                          android.R.drawable.ic_media_pause,
+                          if (paused) "استئناف" else "إيقاف مؤقت",
+                          pauseIntent
+                      ).build())
+                      .addAction(Notification.Action.Builder(
+                          android.R.drawable.ic_delete, "إيقاف", stopIntent
+                      ).build())
                       .build()
                   startForeground(1, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
               }
@@ -524,18 +701,15 @@ jobs:
               private fun showOverlay() {
                   val box = LinearLayout(this)
                   box.orientation = LinearLayout.VERTICAL
-                  box.setBackgroundColor(Color.argb(200, 0, 0, 0))
+                  box.setBackgroundColor(Color.argb(210, 0, 0, 0))
                   box.setPadding(32, 24, 32, 24)
 
                   val ar = TextView(this)
                   ar.setTextColor(Color.WHITE)
-                  ar.textSize = 22f
                   ar.gravity = Gravity.CENTER
-                  ar.textDirection = View.TEXT_DIRECTION_RTL
 
                   val orig = TextView(this)
                   orig.setTextColor(Color.LTGRAY)
-                  orig.textSize = 14f
                   orig.gravity = Gravity.CENTER
                   orig.visibility = View.GONE
 
@@ -557,15 +731,40 @@ jobs:
                   overlay = box
                   arabicView = ar
                   origView = orig
-                  show("⏳ جاري تحميل نموذج التعرف على الصوت...", "")
+                  showFinal("⏳ جاري التحضير...", "")
               }
 
-              private fun show(ar: String, orig: String) {
+              private fun applySizes() {
+                  val size = prefs.getInt("textSize", 22).toFloat()
+                  arabicView?.textSize = size
+                  arabicView?.textDirection = if (tgtLang == "ar" || tgtLang == "fa") View.TEXT_DIRECTION_RTL else View.TEXT_DIRECTION_LTR
+                  origView?.textSize = (size - 7).coerceAtLeast(12f)
+              }
+
+              private fun showFinal(ar: String, orig: String) {
                   ui.post {
+                      applySizes()
                       arabicView?.text = ar
                       origView?.text = orig
                       origView?.visibility = if (orig.isEmpty()) View.GONE else View.VISIBLE
                   }
+              }
+
+              private fun showPending(orig: String) {
+                  ui.post {
+                      applySizes()
+                      origView?.text = "⏳ " + orig
+                      origView?.visibility = View.VISIBLE
+                  }
+              }
+
+              private fun fmt(v: Double): String = String.format("%.1f", v)
+
+              private fun logCaption(line: String) {
+                  try {
+                      val ts = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
+                      File(filesDir, "captions_history.txt").appendText("[" + ts + "] " + line + "\n")
+                  } catch (e: Exception) { }
               }
 
               private fun prepareModel(name: String): Boolean {
@@ -589,24 +788,71 @@ jobs:
                   return false
               }
 
-              private fun translate(lang: String, text: String): String? {
+              private fun translatorFor(lang: String): Translator? {
                   val tag = TranslateLanguage.fromLanguageTag(lang) ?: return null
-                  val tr = translators.getOrPut(tag) {
-                      Translation.getClient(
-                          TranslatorOptions.Builder()
-                              .setSourceLanguage(tag)
-                              .setTargetLanguage(TranslateLanguage.ARABIC)
-                              .build()
-                      )
+                  val tgt = TranslateLanguage.fromLanguageTag(tgtLang) ?: TranslateLanguage.ARABIC
+                  synchronized(translators) {
+                      return translators.getOrPut(tag) {
+                          Translation.getClient(
+                              TranslatorOptions.Builder()
+                                  .setSourceLanguage(tag)
+                                  .setTargetLanguage(tgt)
+                                  .build()
+                          )
+                      }
                   }
+              }
+
+              private fun translate(lang: String, text: String): String? {
+                  val tr = translatorFor(lang) ?: return null
                   Tasks.await(tr.downloadModelIfNeeded(DownloadConditions.Builder().build()))
                   return Tasks.await(tr.translate(text))
               }
 
-              private fun startInference() {
-                  val accurate = getSharedPreferences("prefs", Context.MODE_PRIVATE).getBoolean("accurate", false)
+              private fun startTranslate() {
+                  translateThread = Thread {
+                      try {
+                          val warmLang = if (srcLang.isNotEmpty()) srcLang else "en"
+                          if (warmLang != tgtLang) {
+                              val warm = translatorFor(warmLang)
+                              if (warm != null) {
+                                  Tasks.await(warm.downloadModelIfNeeded(DownloadConditions.Builder().build()))
+                                  Tasks.await(warm.translate("hello"))
+                              }
+                          }
+                      } catch (e: Exception) { }
+                      while (running) {
+                          val p: Pending
+                          try {
+                              p = textQueue.take()
+                          } catch (e: InterruptedException) {
+                              break
+                          }
+                          val t0 = System.nanoTime()
+                          var out: String? = null
+                          try {
+                              out = translate(p.lang, p.text)
+                          } catch (e: Exception) {
+                              out = null
+                          }
+                          val tSec = (System.nanoTime() - t0) / 1000000000.0
+                          if (out != null) {
+                              lastCaption = out
+                              logCaption(out)
+                              showFinal(out, p.text + "   ⏱ " + fmt(p.whisperSec) + "s + " + fmt(tSec) + "s")
+                          } else {
+                              showFinal(if (lastCaption.isEmpty()) "…" else lastCaption,
+                                  "(ما قدرت أترجم من اللغة: " + p.lang + ") " + p.text)
+                          }
+                      }
+                  }
+                  translateThread?.start()
+              }
+
+              private fun startWhisper() {
+                  val accurate = prefs.getBoolean("accurate", false)
                   val modelName = if (accurate) MODEL_BASE else MODEL_TINY
-                  inferThread = Thread {
+                  whisperThread = Thread {
                       var loaded = false
                       try {
                           loaded = prepareModel(modelName)
@@ -614,15 +860,15 @@ jobs:
                           loaded = false
                       }
                       if (!loaded) {
-                          show("خطأ: ما انحمل نموذج الصوت", "")
+                          showFinal("خطأ: ما انحمل نموذج الصوت", "")
                           return@Thread
                       }
-                      show("🎧 جاهز (" + (if (accurate) "دقيق" else "سريع") + ")، شغّل فيديو", "")
+                      showFinal("🎧 جاهز (" + (if (accurate) "دقيق" else "سريع") + ")، شغّل فيديو", "")
 
                       while (running) {
                           val samples: FloatArray
                           try {
-                              samples = queue.take()
+                              samples = audioQueue.take()
                           } catch (e: InterruptedException) {
                               break
                           }
@@ -630,7 +876,7 @@ jobs:
                           var raw: ByteArray? = null
                           val t0 = System.nanoTime()
                           try {
-                              raw = Whisper.transcribe(samples)
+                              raw = Whisper.transcribe(samples, srcLang)
                           } catch (e: Exception) {
                               raw = null
                           }
@@ -644,32 +890,29 @@ jobs:
                           val text = s.substring(sep + 1).trim()
                           if (isNoise(text)) continue
 
-                          if (lang == "ar") {
-                              show(text, "⏱ " + String.format("%.1f", wSec) + "s")
+                          if (lang == tgtLang) {
+                              lastCaption = text
+                              logCaption(text)
+                              showFinal(text, "⏱ " + fmt(wSec) + "s")
                               continue
                           }
 
-                          show("⏳", text)
-                          var ar: String? = null
-                          val t1 = System.nanoTime()
-                          try {
-                              ar = translate(lang, text)
-                          } catch (e: Exception) {
-                              ar = null
+                          showPending(text)
+                          val p = Pending(lang, text, wSec)
+                          if (!textQueue.offer(p)) {
+                              textQueue.poll()
+                              textQueue.offer(p)
                           }
-                          val tSec = (System.nanoTime() - t1) / 1000000000.0
-                          val timing = "  ⏱ " + String.format("%.1f", wSec) + "s + " + String.format("%.1f", tSec) + "s"
-                          show(ar ?: ("(ما قدرت أترجم من اللغة: " + lang + ")"), text + timing)
                       }
                   }
-                  inferThread?.start()
+                  whisperThread?.start()
               }
 
               private fun submit(chunk: ShortArray, len: Int) {
                   val f = FloatArray(len) { i -> chunk[i] / 32768f }
-                  if (!queue.offer(f)) {
-                      queue.poll()
-                      queue.offer(f)
+                  if (!audioQueue.offer(f)) {
+                      audioQueue.poll()
+                      audioQueue.offer(f)
                   }
               }
 
@@ -697,20 +940,25 @@ jobs:
                       recorder = rec
                       rec.startRecording()
 
-                      val shortMode = getSharedPreferences("prefs", Context.MODE_PRIVATE).getBoolean("short", true)
-                      val minLen = if (shortMode) 16000 else 24000
-                      val pauseFrames = if (shortMode) 3 else 4
-                      val maxLen = if (shortMode) SAMPLE_RATE * 3 else SAMPLE_RATE * 5
                       audioThread = Thread {
-                          val frame = ShortArray(SAMPLE_RATE / 10)
-                          val chunk = ShortArray(SAMPLE_RATE * 7)
+                          val frame = ShortArray(SAMPLE_RATE * FRAME_MS / 1000)
+                          val chunk = ShortArray(SAMPLE_RATE * (MAX_CHUNK_MS / 1000 + 1))
                           var len = 0
-                          var speech = false
+                          var inSpeech = false
                           var silent = 0
+                          val minLen = SAMPLE_RATE * MIN_CHUNK_MS / 1000
+                          val maxLen = SAMPLE_RATE * MAX_CHUNK_MS / 1000
                           while (running) {
+                              if (paused) {
+                                  len = 0
+                                  inSpeech = false
+                                  silent = 0
+                                  try { Thread.sleep(100) } catch (e: Exception) { }
+                                  continue
+                              }
                               val n = rec.read(frame, 0, frame.size)
                               if (n <= 0) {
-                                  try { Thread.sleep(50) } catch (e: Exception) { }
+                                  try { Thread.sleep(20) } catch (e: Exception) { }
                                   continue
                               }
                               var sum = 0.0
@@ -720,20 +968,19 @@ jobs:
                               }
                               val rms = sqrt(sum / n)
                               if (rms > SPEECH_RMS) {
-                                  speech = true
+                                  inSpeech = true
                                   silent = 0
-                              } else if (speech) {
+                              } else if (inSpeech) {
                                   silent++
                               }
-                              if (speech) {
+                              if (inSpeech) {
                                   System.arraycopy(frame, 0, chunk, len, n)
                                   len += n
-                                  val pauseReached = silent >= pauseFrames && len >= minLen
-                                  val tooLong = len >= maxLen
-                                  if (pauseReached || tooLong) {
+                                  val pauseFlush = silent >= FLUSH_SILENT_FRAMES && len >= minLen
+                                  if (pauseFlush || len >= maxLen) {
                                       submit(chunk, len)
                                       len = 0
-                                      speech = false
+                                      inSpeech = false
                                       silent = 0
                                   }
                               }
@@ -741,22 +988,28 @@ jobs:
                       }
                       audioThread?.start()
                   } catch (e: Exception) {
-                      show("خطأ: " + e.message, "")
+                      showFinal("خطأ: " + e.message, "")
                   }
               }
 
               override fun onDestroy() {
                   running = false
-                  inferThread?.interrupt()
+                  whisperThread?.interrupt()
+                  translateThread?.interrupt()
                   try { audioThread?.join(500) } catch (e: Exception) { }
+                  try { whisperThread?.join(500) } catch (e: Exception) { }
+                  try { translateThread?.join(500) } catch (e: Exception) { }
                   try { recorder?.stop() } catch (e: Exception) { }
                   recorder?.release()
                   recorder = null
-                  queue.clear()
-                  translators.values.forEach {
-                      try { it.close() } catch (e: Exception) { }
+                  audioQueue.clear()
+                  textQueue.clear()
+                  synchronized(translators) {
+                      translators.values.forEach {
+                          try { it.close() } catch (e: Exception) { }
+                      }
+                      translators.clear()
                   }
-                  translators.clear()
                   projectionCallback?.let { projection?.unregisterCallback(it) }
                   projection?.stop()
                   projection = null
