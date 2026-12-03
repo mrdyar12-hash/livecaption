@@ -39,6 +39,7 @@ jobs:
 
       - name: Download Whisper model
         run: |
+          curl -L --fail --retry 3 -o app/src/main/assets/ggml-tiny-q5_1.bin https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny-q5_1.bin
           curl -L --fail --retry 3 -o app/src/main/assets/ggml-base-q5_1.bin https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base-q5_1.bin
           ls -l app/src/main/assets
 
@@ -90,8 +91,8 @@ jobs:
                   applicationId = "com.example.livecaption"
                   minSdk = 29
                   targetSdk = 34
-                  versionCode = 3
-                  versionName = "0.3"
+                  versionCode = 5
+                  versionName = "0.5"
 
                   ndk {
                       abiFilters.add("arm64-v8a")
@@ -161,17 +162,24 @@ jobs:
           #include "whisper.h"
 
           static whisper_context * g_ctx = nullptr;
+          static std::string g_path;
 
           extern "C" JNIEXPORT jboolean JNICALL
           Java_com_example_livecaption_Whisper_loadModel(JNIEnv * env, jobject, jstring path) {
-              if (g_ctx != nullptr) {
+              const char * p = env->GetStringUTFChars(path, nullptr);
+              std::string np(p);
+              env->ReleaseStringUTFChars(path, p);
+              if (g_ctx != nullptr && g_path == np) {
                   return JNI_TRUE;
               }
-              const char * p = env->GetStringUTFChars(path, nullptr);
+              if (g_ctx != nullptr) {
+                  whisper_free(g_ctx);
+                  g_ctx = nullptr;
+              }
               whisper_context_params cp = whisper_context_default_params();
               cp.use_gpu = false;
-              g_ctx = whisper_init_from_file_with_params(p, cp);
-              env->ReleaseStringUTFChars(path, p);
+              g_ctx = whisper_init_from_file_with_params(np.c_str(), cp);
+              g_path = np;
               return g_ctx != nullptr ? JNI_TRUE : JNI_FALSE;
           }
 
@@ -194,6 +202,11 @@ jobs:
                   wp.print_special = false;
                   wp.suppress_blank = true;
                   wp.no_speech_thold = 0.6f;
+                  wp.no_timestamps = true;
+                  wp.temperature_inc = 0.0f;
+                  wp.greedy.best_of = 1;
+                  int ac = (int) (n / 320) + 150;
+                  wp.audio_ctx = ac > 1500 ? 1500 : ac;
 
                   int rc = whisper_full(g_ctx, wp, data, (int) n);
                   env->ReleaseFloatArrayElements(samples, data, JNI_ABORT);
@@ -276,6 +289,7 @@ jobs:
           import android.view.Gravity
           import android.view.View
           import android.widget.Button
+          import android.widget.CheckBox
           import android.widget.LinearLayout
           import android.widget.TextView
           import android.widget.Toast
@@ -309,7 +323,26 @@ jobs:
                       stopService(Intent(this, CaptureService::class.java))
                   }
 
+                  val accurate = CheckBox(this)
+                  accurate.text = "نموذج أدق (أبطأ)"
+                  accurate.textDirection = View.TEXT_DIRECTION_RTL
+                  val prefs = getSharedPreferences("prefs", Context.MODE_PRIVATE)
+                  accurate.isChecked = prefs.getBoolean("accurate", false)
+                  accurate.setOnCheckedChangeListener { _, checked ->
+                      prefs.edit().putBoolean("accurate", checked).apply()
+                  }
+
+                  val shortMode = CheckBox(this)
+                  shortMode.text = "تقطيع قصير: ترجمة أسرع بجمل أقصر"
+                  shortMode.textDirection = View.TEXT_DIRECTION_RTL
+                  shortMode.isChecked = prefs.getBoolean("short", true)
+                  shortMode.setOnCheckedChangeListener { _, checked ->
+                      prefs.edit().putBoolean("short", checked).apply()
+                  }
+
                   root.addView(info)
+                  root.addView(accurate)
+                  root.addView(shortMode)
                   root.addView(start)
                   root.addView(stop)
                   setContentView(root)
@@ -409,7 +442,8 @@ jobs:
                   const val ACTION_STOP = "com.example.livecaption.STOP"
                   private const val CHANNEL_ID = "capture"
                   private const val SAMPLE_RATE = 16000
-                  private const val MODEL_FILE = "ggml-base-q5_1.bin"
+                  private const val MODEL_TINY = "ggml-tiny-q5_1.bin"
+                  private const val MODEL_BASE = "ggml-base-q5_1.bin"
                   private const val SPEECH_RMS = 300.0
               }
 
@@ -425,7 +459,7 @@ jobs:
               private var origView: TextView? = null
               private val ui = Handler(Looper.getMainLooper())
 
-              private val queue = LinkedBlockingQueue<FloatArray>(2)
+              private val queue = LinkedBlockingQueue<FloatArray>(1)
               private val translators = HashMap<String, Translator>()
 
               override fun onBind(intent: Intent?): IBinder? = null
@@ -534,11 +568,11 @@ jobs:
                   }
               }
 
-              private fun prepareModel(): Boolean {
-                  val out = File(filesDir, MODEL_FILE)
+              private fun prepareModel(name: String): Boolean {
+                  val out = File(filesDir, name)
                   if (!out.exists() || out.length() < 10000000L) {
-                      val tmp = File(filesDir, MODEL_FILE + ".tmp")
-                      assets.open(MODEL_FILE).use { input ->
+                      val tmp = File(filesDir, name + ".tmp")
+                      assets.open(name).use { input ->
                           tmp.outputStream().use { output -> input.copyTo(output) }
                       }
                       if (!tmp.renameTo(out)) return false
@@ -570,10 +604,12 @@ jobs:
               }
 
               private fun startInference() {
+                  val accurate = getSharedPreferences("prefs", Context.MODE_PRIVATE).getBoolean("accurate", false)
+                  val modelName = if (accurate) MODEL_BASE else MODEL_TINY
                   inferThread = Thread {
                       var loaded = false
                       try {
-                          loaded = prepareModel()
+                          loaded = prepareModel(modelName)
                       } catch (e: Exception) {
                           loaded = false
                       }
@@ -581,7 +617,7 @@ jobs:
                           show("خطأ: ما انحمل نموذج الصوت", "")
                           return@Thread
                       }
-                      show("🎧 جاهز، شغّل فيديو", "")
+                      show("🎧 جاهز (" + (if (accurate) "دقيق" else "سريع") + ")، شغّل فيديو", "")
 
                       while (running) {
                           val samples: FloatArray
@@ -592,11 +628,13 @@ jobs:
                           }
 
                           var raw: ByteArray? = null
+                          val t0 = System.nanoTime()
                           try {
                               raw = Whisper.transcribe(samples)
                           } catch (e: Exception) {
                               raw = null
                           }
+                          val wSec = (System.nanoTime() - t0) / 1000000000.0
                           if (raw == null) continue
 
                           val s = String(raw, Charsets.UTF_8)
@@ -607,18 +645,21 @@ jobs:
                           if (isNoise(text)) continue
 
                           if (lang == "ar") {
-                              show(text, "")
+                              show(text, "⏱ " + String.format("%.1f", wSec) + "s")
                               continue
                           }
 
                           show("⏳", text)
                           var ar: String? = null
+                          val t1 = System.nanoTime()
                           try {
                               ar = translate(lang, text)
                           } catch (e: Exception) {
                               ar = null
                           }
-                          show(ar ?: ("(ما قدرت أترجم من اللغة: " + lang + ")"), text)
+                          val tSec = (System.nanoTime() - t1) / 1000000000.0
+                          val timing = "  ⏱ " + String.format("%.1f", wSec) + "s + " + String.format("%.1f", tSec) + "s"
+                          show(ar ?: ("(ما قدرت أترجم من اللغة: " + lang + ")"), text + timing)
                       }
                   }
                   inferThread?.start()
@@ -656,8 +697,12 @@ jobs:
                       recorder = rec
                       rec.startRecording()
 
+                      val shortMode = getSharedPreferences("prefs", Context.MODE_PRIVATE).getBoolean("short", true)
+                      val minLen = if (shortMode) 16000 else 24000
+                      val pauseFrames = if (shortMode) 3 else 4
+                      val maxLen = if (shortMode) SAMPLE_RATE * 3 else SAMPLE_RATE * 5
                       audioThread = Thread {
-                          val frame = ShortArray(SAMPLE_RATE / 5)
+                          val frame = ShortArray(SAMPLE_RATE / 10)
                           val chunk = ShortArray(SAMPLE_RATE * 7)
                           var len = 0
                           var speech = false
@@ -683,8 +728,8 @@ jobs:
                               if (speech) {
                                   System.arraycopy(frame, 0, chunk, len, n)
                                   len += n
-                                  val pauseReached = silent >= 3 && len >= 24000
-                                  val tooLong = len >= SAMPLE_RATE * 6
+                                  val pauseReached = silent >= pauseFrames && len >= minLen
+                                  val tooLong = len >= maxLen
                                   if (pauseReached || tooLong) {
                                       submit(chunk, len)
                                       len = 0
