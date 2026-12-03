@@ -113,8 +113,8 @@ jobs:
                   applicationId = "com.example.livecaption"
                   minSdk = 29
                   targetSdk = 34
-                  versionCode = 6
-                  versionName = "0.6"
+                  versionCode = 7
+                  versionName = "0.7"
 
                   ndk {
                       abiFilters.add("arm64-v8a")
@@ -392,7 +392,7 @@ jobs:
                   root.addView(title)
 
                   val info = TextView(this)
-                  info.text = "بيترجم صوت أي فيديو عم يشتغل على جوالك بشكل مباشر، والترجمة بتطلع فوق الشاشة.\nالصوت بينسجّل من الجوال مباشرة (مش من المايك).\nبعض التطبيقات بتمنع تسجيل صوتها (مثل تطبيقات بث محمية) — مع هدول ما رح يطلع شي.\nكل شي بيشتغل على الجهاز بدون إنترنت، بس أول مرة لكل لغة بتحتاج نت لتحميل حزمتها."
+                  info.text = "بيترجم صوت أي فيديو عم يشتغل على جوالك بشكل مباشر، والترجمة بتطلع فوق الشاشة.\nالصوت بينسجّل من الجوال مباشرة (مش من المايك).\nبعض التطبيقات بتمنع تسجيل صوتها (مثل تطبيقات بث محمية) — مع هدول ما رح يطلع شي.\nكل شي بيشتغل على الجهاز بدون إنترنت، بس أول مرة لكل لغة بتحتاج نت لتحميل حزمتها.\nبأندرويد 14 وأحدث: بنافذة إذن التسجيل اختر «مشاركة الشاشة كاملة» مش تطبيق واحد، وإلا ما بينسجّل صوت باقي التطبيقات."
                   info.textSize = 14f
                   info.setTextColor(Color.DKGRAY)
                   info.textDirection = View.TEXT_DIRECTION_RTL
@@ -573,11 +573,13 @@ jobs:
                   private const val SAMPLE_RATE = 16000
                   private const val MODEL_TINY = "ggml-tiny-q5_1.bin"
                   private const val MODEL_BASE = "ggml-base-q5_1.bin"
-                  private const val SPEECH_RMS = 300.0
+                  private const val SPEECH_RMS = 120.0
                   private const val FRAME_MS = 50
                   private const val MAX_CHUNK_MS = 2500
                   private const val MIN_CHUNK_MS = 400
                   private const val FLUSH_SILENT_FRAMES = 6
+                  private const val STATUS_LEVEL_MS = 300L
+                  private const val SILENCE_HINT_MS = 8000L
               }
 
               data class Pending(val lang: String, val text: String, val whisperSec: Double)
@@ -598,12 +600,19 @@ jobs:
               private var overlay: LinearLayout? = null
               private var arabicView: TextView? = null
               private var origView: TextView? = null
+              private var statusView: TextView? = null
               private val ui = Handler(Looper.getMainLooper())
 
               private val audioQueue = LinkedBlockingQueue<FloatArray>(2)
               private val textQueue = LinkedBlockingQueue<Pending>(8)
               private val translators = HashMap<String, Translator>()
               @Volatile private var lastCaption = ""
+
+              @Volatile private var engineState = "جاري التحضير…"
+              private var lastLevelShown = 0L
+              private var lastSpeechAt = 0L
+              private var chunksDone = 0
+              private var readErrors = 0
 
               override fun onBind(intent: Intent?): IBinder? = null
 
@@ -659,9 +668,13 @@ jobs:
                   paused = !paused
                   if (paused) {
                       try { recorder?.stop() } catch (e: Exception) { }
+                      engineState = "متوقف مؤقتًا"
+                      showStatus(engineState)
                       showFinal("⏸ متوقف مؤقتًا", "")
                   } else {
                       try { recorder?.startRecording() } catch (e: Exception) { }
+                      engineState = "مستمع…"
+                      showStatus(engineState)
                       showFinal(if (lastCaption.isEmpty()) "▶️ الترجمة شغّالة" else lastCaption, "")
                   }
                   startAsForeground()
@@ -713,8 +726,15 @@ jobs:
                   orig.gravity = Gravity.CENTER
                   orig.visibility = View.GONE
 
+                  val st = TextView(this)
+                  st.setTextColor(Color.rgb(255, 213, 79))
+                  st.textSize = 12f
+                  st.gravity = Gravity.CENTER
+                  st.textDirection = View.TEXT_DIRECTION_RTL
+
                   box.addView(ar)
                   box.addView(orig)
+                  box.addView(st)
 
                   val params = WindowManager.LayoutParams(
                       WindowManager.LayoutParams.MATCH_PARENT,
@@ -731,6 +751,8 @@ jobs:
                   overlay = box
                   arabicView = ar
                   origView = orig
+                  statusView = st
+                  showStatus(engineState)
                   showFinal("⏳ جاري التحضير...", "")
               }
 
@@ -755,6 +777,12 @@ jobs:
                       applySizes()
                       origView?.text = "⏳ " + orig
                       origView?.visibility = View.VISIBLE
+                  }
+              }
+
+              private fun showStatus(s: String) {
+                  ui.post {
+                      statusView?.text = s
                   }
               }
 
@@ -805,6 +833,7 @@ jobs:
 
               private fun translate(lang: String, text: String): String? {
                   val tr = translatorFor(lang) ?: return null
+                  engineState = "⬇️ عم جهّز حزمة " + lang + "…"
                   Tasks.await(tr.downloadModelIfNeeded(DownloadConditions.Builder().build()))
                   return Tasks.await(tr.translate(text))
               }
@@ -816,8 +845,12 @@ jobs:
                           if (warmLang != tgtLang) {
                               val warm = translatorFor(warmLang)
                               if (warm != null) {
-                                  Tasks.await(warm.downloadModelIfNeeded(DownloadConditions.Builder().build()))
-                                  Tasks.await(warm.translate("hello"))
+                                  try {
+                                      Tasks.await(warm.downloadModelIfNeeded(DownloadConditions.Builder().build()))
+                                      Tasks.await(warm.translate("hello"))
+                                  } catch (e: Exception) {
+                                      engineState = "⚠️ حزمة اللغة محتاجة نت أول مرة"
+                                  }
                               }
                           }
                       } catch (e: Exception) { }
@@ -834,16 +867,19 @@ jobs:
                               out = translate(p.lang, p.text)
                           } catch (e: Exception) {
                               out = null
+                              engineState = "خطأ ترجمة: " + (e.message ?: "؟")
                           }
                           val tSec = (System.nanoTime() - t0) / 1000000000.0
                           if (out != null) {
                               lastCaption = out
                               logCaption(out)
+                              engineState = "تمت الترجمة ✅"
                               showFinal(out, p.text + "   ⏱ " + fmt(p.whisperSec) + "s + " + fmt(tSec) + "s")
                           } else {
                               showFinal(if (lastCaption.isEmpty()) "…" else lastCaption,
                                   "(ما قدرت أترجم من اللغة: " + p.lang + ") " + p.text)
                           }
+                          showStatus(engineState)
                       }
                   }
                   translateThread?.start()
@@ -858,11 +894,15 @@ jobs:
                           loaded = prepareModel(modelName)
                       } catch (e: Exception) {
                           loaded = false
+                          engineState = "خطأ تحميل النموذج: " + (e.message ?: "؟")
                       }
                       if (!loaded) {
+                          showStatus(engineState)
                           showFinal("خطأ: ما انحمل نموذج الصوت", "")
                           return@Thread
                       }
+                      engineState = "مستمع…"
+                      showStatus(engineState)
                       showFinal("🎧 جاهز (" + (if (accurate) "دقيق" else "سريع") + ")، شغّل فيديو", "")
 
                       while (running) {
@@ -873,12 +913,18 @@ jobs:
                               break
                           }
 
+                          chunksDone++
+                          engineState = "⚙️ عم حلّل المقطع " + chunksDone + "…"
+                          showStatus(engineState)
+
                           var raw: ByteArray? = null
                           val t0 = System.nanoTime()
                           try {
                               raw = Whisper.transcribe(samples, srcLang)
                           } catch (e: Exception) {
                               raw = null
+                              engineState = "خطأ تحليل: " + (e.message ?: "؟")
+                              showStatus(engineState)
                           }
                           val wSec = (System.nanoTime() - t0) / 1000000000.0
                           if (raw == null) continue
@@ -888,6 +934,15 @@ jobs:
                           if (sep < 0) continue
                           val lang = s.substring(0, sep)
                           val text = s.substring(sep + 1).trim()
+
+                          if (text.isEmpty()) {
+                              engineState = "🗣 (ما في كلام بالمقطع، ⏱ " + fmt(wSec) + "s)"
+                              showStatus(engineState)
+                              continue
+                          }
+                          engineState = "🗣 سمعت: " + text.take(60)
+                          showStatus(engineState)
+
                           if (isNoise(text)) continue
 
                           if (lang == tgtLang) {
@@ -937,57 +992,93 @@ jobs:
                           .setBufferSizeInBytes(bufBytes)
                           .setAudioPlaybackCaptureConfig(config)
                           .build()
+                      if (rec.state != AudioRecord.STATE_INITIALIZED) {
+                          engineState = "خطأ: مسجّل الصوت ما انبنى"
+                          showStatus(engineState)
+                          showFinal("خطأ: ما قدرت سجّل صوت الجوال", "جرّب أعد تشغيل الجوال، وتأكد من إذن المايكروفون للتطبيق")
+                          return
+                      }
                       recorder = rec
                       rec.startRecording()
+                      if (rec.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+                          engineState = "خطأ: التسجيل ما بلّش"
+                          showStatus(engineState)
+                          showFinal("خطأ: التسجيل ما بلّش", "أغلق أي تطبيق تاني عم يستخدم المايك وجرب من جديد")
+                          return
+                      }
 
+                      lastSpeechAt = System.currentTimeMillis()
                       audioThread = Thread {
-                          val frame = ShortArray(SAMPLE_RATE * FRAME_MS / 1000)
-                          val chunk = ShortArray(SAMPLE_RATE * (MAX_CHUNK_MS / 1000 + 1))
-                          var len = 0
-                          var inSpeech = false
-                          var silent = 0
-                          val minLen = SAMPLE_RATE * MIN_CHUNK_MS / 1000
-                          val maxLen = SAMPLE_RATE * MAX_CHUNK_MS / 1000
-                          while (running) {
-                              if (paused) {
-                                  len = 0
-                                  inSpeech = false
-                                  silent = 0
-                                  try { Thread.sleep(100) } catch (e: Exception) { }
-                                  continue
-                              }
-                              val n = rec.read(frame, 0, frame.size)
-                              if (n <= 0) {
-                                  try { Thread.sleep(20) } catch (e: Exception) { }
-                                  continue
-                              }
-                              var sum = 0.0
-                              for (i in 0 until n) {
-                                  val v = frame[i].toDouble()
-                                  sum += v * v
-                              }
-                              val rms = sqrt(sum / n)
-                              if (rms > SPEECH_RMS) {
-                                  inSpeech = true
-                                  silent = 0
-                              } else if (inSpeech) {
-                                  silent++
-                              }
-                              if (inSpeech) {
-                                  System.arraycopy(frame, 0, chunk, len, n)
-                                  len += n
-                                  val pauseFlush = silent >= FLUSH_SILENT_FRAMES && len >= minLen
-                                  if (pauseFlush || len >= maxLen) {
-                                      submit(chunk, len)
+                          try {
+                              val frame = ShortArray(SAMPLE_RATE * FRAME_MS / 1000)
+                              val chunk = ShortArray(SAMPLE_RATE * (MAX_CHUNK_MS / 1000 + 1))
+                              var len = 0
+                              var inSpeech = false
+                              var silent = 0
+                              val minLen = SAMPLE_RATE * MIN_CHUNK_MS / 1000
+                              val maxLen = SAMPLE_RATE * MAX_CHUNK_MS / 1000
+                              while (running) {
+                                  if (paused) {
                                       len = 0
                                       inSpeech = false
                                       silent = 0
+                                      try { Thread.sleep(100) } catch (e: Exception) { }
+                                      continue
+                                  }
+                                  val n = rec.read(frame, 0, frame.size)
+                                  if (n <= 0) {
+                                      if (n < 0) {
+                                          readErrors++
+                                          engineState = "خطأ قراءة صوت (" + n + ") x" + readErrors
+                                          showStatus(engineState)
+                                      }
+                                      try { Thread.sleep(20) } catch (e: Exception) { }
+                                      continue
+                                  }
+                                  var sum = 0.0
+                                  for (i in 0 until n) {
+                                      val v = frame[i].toDouble()
+                                      sum += v * v
+                                  }
+                                  val rms = sqrt(sum / n)
+                                  val now = System.currentTimeMillis()
+                                  if (rms > SPEECH_RMS) {
+                                      inSpeech = true
+                                      silent = 0
+                                      lastSpeechAt = now
+                                  } else if (inSpeech) {
+                                      silent++
+                                  }
+                                  if (now - lastLevelShown >= STATUS_LEVEL_MS) {
+                                      lastLevelShown = now
+                                      val levelLine = "🔊 " + rms.toInt() + " | " + engineState
+                                      if (now - lastSpeechAt > SILENCE_HINT_MS && !inSpeech) {
+                                          showStatus(levelLine + "\n⚠️ واصلني صمت بس: جرّب يوتيوب أو ارفع الصوت. بعض التطبيقات بتمنع تسجيل صوتها (نتفليكس/شاهد)، وبأندرويد 14+ لازم تختار «مشاركة الشاشة كاملة» بنافذة الإذن.")
+                                      } else {
+                                          showStatus(levelLine)
+                                      }
+                                  }
+                                  if (inSpeech) {
+                                      System.arraycopy(frame, 0, chunk, len, n)
+                                      len += n
+                                      val pauseFlush = silent >= FLUSH_SILENT_FRAMES && len >= minLen
+                                      if (pauseFlush || len >= maxLen) {
+                                          submit(chunk, len)
+                                          len = 0
+                                          inSpeech = false
+                                          silent = 0
+                                      }
                                   }
                               }
+                          } catch (e: Exception) {
+                              engineState = "خطأ خيط الصوت: " + (e.message ?: "؟")
+                              showStatus(engineState)
                           }
                       }
                       audioThread?.start()
                   } catch (e: Exception) {
+                      engineState = "خطأ التقاط: " + (e.message ?: "؟")
+                      showStatus(engineState)
                       showFinal("خطأ: " + e.message, "")
                   }
               }
@@ -1022,6 +1113,7 @@ jobs:
                   super.onDestroy()
               }
           }
+
           EOF
 
       - name: Build debug APK
