@@ -113,8 +113,8 @@ jobs:
                   applicationId = "com.example.livecaption"
                   minSdk = 29
                   targetSdk = 34
-                  versionCode = 7
-                  versionName = "0.7"
+                  versionCode = 8
+                  versionName = "0.8"
 
                   ndk {
                       abiFilters.add("arm64-v8a")
@@ -562,6 +562,7 @@ jobs:
           import java.util.Date
           import java.util.Locale
           import java.util.concurrent.LinkedBlockingQueue
+          import java.util.concurrent.TimeUnit
           import kotlin.math.sqrt
 
           class CaptureService : Service() {
@@ -580,6 +581,9 @@ jobs:
                   private const val FLUSH_SILENT_FRAMES = 6
                   private const val STATUS_LEVEL_MS = 300L
                   private const val SILENCE_HINT_MS = 8000L
+                  private const val DOWNLOAD_TIMEOUT_SEC = 60L
+                  private const val TRANSLATE_TIMEOUT_SEC = 15L
+                  private const val WARMUP_TIMEOUT_SEC = 45L
               }
 
               data class Pending(val lang: String, val text: String, val whisperSec: Double)
@@ -613,6 +617,7 @@ jobs:
               private var lastSpeechAt = 0L
               private var chunksDone = 0
               private var readErrors = 0
+              private var zeroReads = 0L
 
               override fun onBind(intent: Intent?): IBinder? = null
 
@@ -772,10 +777,25 @@ jobs:
                   }
               }
 
-              private fun showPending(orig: String) {
+              private fun showPending(lang: String, orig: String) {
                   ui.post {
                       applySizes()
-                      origView?.text = "⏳ " + orig
+                      origView?.textDirection = if (lang == "ar" || lang == "fa") View.TEXT_DIRECTION_RTL else View.TEXT_DIRECTION_LTR
+                      origView?.text = "🗣 " + lang + ": " + orig
+                      origView?.visibility = View.VISIBLE
+                      if (lastCaption.isEmpty()) {
+                          arabicView?.textDirection = View.TEXT_DIRECTION_LTR
+                          arabicView?.text = "⏳ " + orig
+                      }
+                  }
+              }
+
+              private fun showUntranslated(p: Pending, err: String?) {
+                  ui.post {
+                      applySizes()
+                      arabicView?.textDirection = if (p.lang == "ar" || p.lang == "fa") View.TEXT_DIRECTION_RTL else View.TEXT_DIRECTION_LTR
+                      arabicView?.text = p.text
+                      origView?.text = "⚠️ ما انترجمت: " + (err ?: ("لغة غير مدعومة: " + p.lang))
                       origView?.visibility = View.VISIBLE
                   }
               }
@@ -833,9 +853,12 @@ jobs:
 
               private fun translate(lang: String, text: String): String? {
                   val tr = translatorFor(lang) ?: return null
-                  engineState = "⬇️ عم جهّز حزمة " + lang + "…"
-                  Tasks.await(tr.downloadModelIfNeeded(DownloadConditions.Builder().build()))
-                  return Tasks.await(tr.translate(text))
+                  engineState = "⬇️ عم جهّز حزمة " + lang + "… (أول مرة بدها نت)"
+                  showStatus(engineState)
+                  Tasks.await(tr.downloadModelIfNeeded(DownloadConditions.Builder().build()), DOWNLOAD_TIMEOUT_SEC, TimeUnit.SECONDS)
+                  engineState = "🌐 عم ترجم…"
+                  showStatus(engineState)
+                  return Tasks.await(tr.translate(text), TRANSLATE_TIMEOUT_SEC, TimeUnit.SECONDS)
               }
 
               private fun startTranslate() {
@@ -846,10 +869,13 @@ jobs:
                               val warm = translatorFor(warmLang)
                               if (warm != null) {
                                   try {
-                                      Tasks.await(warm.downloadModelIfNeeded(DownloadConditions.Builder().build()))
-                                      Tasks.await(warm.translate("hello"))
+                                      engineState = "⬇️ عم حمّل حزمة " + warmLang + "…"
+                                      showStatus(engineState)
+                                      Tasks.await(warm.downloadModelIfNeeded(DownloadConditions.Builder().build()), WARMUP_TIMEOUT_SEC, TimeUnit.SECONDS)
+                                      Tasks.await(warm.translate("hello"), TRANSLATE_TIMEOUT_SEC, TimeUnit.SECONDS)
                                   } catch (e: Exception) {
-                                      engineState = "⚠️ حزمة اللغة محتاجة نت أول مرة"
+                                      engineState = "⚠️ حزمة اللغة محتاجة نت أول مرة (" + (e.message ?: "؟") + ")"
+                                      showStatus(engineState)
                                   }
                               }
                           }
@@ -863,11 +889,20 @@ jobs:
                           }
                           val t0 = System.nanoTime()
                           var out: String? = null
+                          var err: String? = null
                           try {
                               out = translate(p.lang, p.text)
                           } catch (e: Exception) {
                               out = null
-                              engineState = "خطأ ترجمة: " + (e.message ?: "؟")
+                              err = e.message
+                          }
+                          if (out == null) {
+                              try {
+                                  out = translate(p.lang, p.text)
+                              } catch (e: Exception) {
+                                  out = null
+                                  err = e.message
+                              }
                           }
                           val tSec = (System.nanoTime() - t0) / 1000000000.0
                           if (out != null) {
@@ -875,11 +910,12 @@ jobs:
                               logCaption(out)
                               engineState = "تمت الترجمة ✅"
                               showFinal(out, p.text + "   ⏱ " + fmt(p.whisperSec) + "s + " + fmt(tSec) + "s")
+                              showStatus(engineState)
                           } else {
-                              showFinal(if (lastCaption.isEmpty()) "…" else lastCaption,
-                                  "(ما قدرت أترجم من اللغة: " + p.lang + ") " + p.text)
+                              engineState = "خطأ ترجمة: " + (err ?: "اللغة " + p.lang + " غير مدعومة")
+                              showStatus(engineState)
+                              showUntranslated(p, err)
                           }
-                          showStatus(engineState)
                       }
                   }
                   translateThread?.start()
@@ -952,7 +988,7 @@ jobs:
                               continue
                           }
 
-                          showPending(text)
+                          showPending(lang, text)
                           val p = Pending(lang, text, wSec)
                           if (!textQueue.offer(p)) {
                               textQueue.poll()
@@ -1031,10 +1067,16 @@ jobs:
                                           readErrors++
                                           engineState = "خطأ قراءة صوت (" + n + ") x" + readErrors
                                           showStatus(engineState)
+                                      } else {
+                                          zeroReads++
+                                          if (zeroReads == 75L) {
+                                              showStatus("⚠️ التسجيل شغّال بس ما عم يوصل صوت — جرّب أعد التشغيل من زر ابدأ واختر «مشاركة الشاشة كاملة»")
+                                          }
                                       }
                                       try { Thread.sleep(20) } catch (e: Exception) { }
                                       continue
                                   }
+                                  zeroReads = 0
                                   var sum = 0.0
                                   for (i in 0 until n) {
                                       val v = frame[i].toDouble()
